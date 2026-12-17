@@ -34,3 +34,30 @@ class DocumentationLinksTest(unittest.TestCase):
                     self.assertTrue((source.parent / path).is_file(), f"Missing guide {href}")
 
         self.assertEqual(referenced, set(guides.values()))
+
+    def test_readme_navigation_targets(self):
+        """Check both roadmap links, contributor guidance and the trust model (#2013)."""
+        readme = ROOT / "README.md"
+        content = readme.read_text(encoding="utf-8")
+        links = LINK.findall(content)
+        for label in ("Roadmap", "roadmap section", "Wave Contributors", "Trust Slice Model"):
+            with self.subTest(label=label):
+                destinations = [href for text, href in links if text == label]
+                self.assertTrue(destinations, f"Missing README link for {label}")
+                for href in destinations:
+                    path, _, fragment = href.partition("#")
+                    target = ROOT / path if path else readme
+                    self.assertTrue(target.is_file(), f"Missing README destination {href}")
+                    if target == readme:
+                        self.assertTrue(fragment, f"Missing section in {href}")
+                    if fragment:
+                        # The README's emoji-prefixed headings retain the leading space
+                        # as a hyphen in GitHub's generated section IDs.
+                        headings = re.findall(
+                            r"^#+ (.+)$", target.read_text(encoding="utf-8"), re.MULTILINE
+                        )
+                        anchors = {
+                            re.sub(r"[^\w -]", "", title.lower()).replace(" ", "-")
+                            for title in headings
+                        }
+                        self.assertIn(fragment, anchors, f"Missing section for {href}")
