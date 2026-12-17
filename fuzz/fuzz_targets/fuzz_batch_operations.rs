@@ -3,7 +3,7 @@
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use soroban_sdk::{testutils::Address as _, Address, Bytes, Env};
-use quorum_proof::{QuorumProofContract, QuorumProofContractClient};
+use quorum_proof::{ContractError, QuorumProofContract, QuorumProofContractClient};
 
 /// Fuzz testing for batch credential issuance operations at scale
 ///
@@ -37,64 +37,49 @@ struct BatchOperationsFuzzInput {
 }
 
 fuzz_target!(|input: BatchOperationsFuzzInput| {
+    if input.test_single_issuer {
+        run_batch(&input, test_single_issuer_batch);
+    }
+    if input.test_multiple_issuers {
+        run_batch(&input, test_multiple_issuers_batch);
+    }
+    if input.test_verification {
+        run_batch(&input, test_large_batch_with_verification);
+    }
+    run_batch(&input, test_maximum_batch_size);
+});
+
+fn run_batch(
+    input: &BatchOperationsFuzzInput,
+    scenario: fn(&Env, &QuorumProofContractClient, &BatchOperationsFuzzInput),
+) {
     let env = Env::default();
     env.mock_all_auths();
+    let id = env.register_contract(None, QuorumProofContract);
+    let client = QuorumProofContractClient::new(&env, &id);
+    client.initialize(&Address::generate(&env));
+    scenario(&env, &client, input);
+}
 
-    let contract_id = env.register_contract(None, QuorumProofContract);
-    let client = QuorumProofContractClient::new(&env, &contract_id);
-    let admin = Address::generate(&env);
-
-    // Initialize contract; if it fails (e.g. already initialized) skip this input.
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        client.initialize(&admin)
-    }))
-    .is_err()
-    {
-        return;
+// Each issuance models a separate transaction. Keep the ledger state, but
+// don't charge all previous calls against this invocation's budget.
+fn issue(
+    env: &Env,
+    client: &QuorumProofContractClient,
+    issuer: &Address,
+    subject: &Address,
+    credential_type: u32,
+    metadata: &Bytes,
+) -> Option<u64> {
+    env.budget().reset_default();
+    match client.try_issue_credential(issuer, subject, &credential_type, metadata, &None, &0) {
+        Ok(Ok(id)) => Some(id),
+        Err(Ok(error)) if [ContractError::RateLimitExceeded, ContractError::PermissionDenied]
+            .iter()
+            .any(|code| error == soroban_sdk::Error::from_contract_error(*code as u32)) => None,
+        other => panic!("unexpected batch issuance result: {other:?}"),
     }
-
-    // Test 1: Single issuer batch operations
-    if input.test_single_issuer {
-        let env1 = Env::default();
-        env1.mock_all_auths();
-        let cid1 = env1.register_contract(None, QuorumProofContract);
-        let cl1 = QuorumProofContractClient::new(&env1, &cid1);
-        let admin1 = Address::generate(&env1);
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cl1.initialize(&admin1))).is_err() {
-            return;
-        }
-        test_single_issuer_batch(&env1, &cl1, &input);
-    }
-
-    // Test 2: Multiple issuers concurrent batches
-    if input.test_multiple_issuers {
-        let env2 = Env::default();
-        env2.mock_all_auths();
-        let cid2 = env2.register_contract(None, QuorumProofContract);
-        let cl2 = QuorumProofContractClient::new(&env2, &cid2);
-        let admin2 = Address::generate(&env2);
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cl2.initialize(&admin2))).is_err() {
-            return;
-        }
-        test_multiple_issuers_batch(&env2, &cl2, &input);
-    }
-
-    // Test 3: Large batch with integrity verification
-    if input.test_verification {
-        let env3 = Env::default();
-        env3.mock_all_auths();
-        let cid3 = env3.register_contract(None, QuorumProofContract);
-        let cl3 = QuorumProofContractClient::new(&env3, &cid3);
-        let admin3 = Address::generate(&env3);
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cl3.initialize(&admin3))).is_err() {
-            return;
-        }
-        test_large_batch_with_verification(&env3, &cl3, &input);
-    }
-
-    // Test 4: Stress test with maximum batch size (uses its own fresh env internally)
-    test_maximum_batch_size(&input);
-});
+}
 
 /// Test single issuer issuing a large batch of credentials.
 ///
@@ -152,7 +137,7 @@ fn test_multiple_issuers_batch(
     let num_issuers = ((input.batch_iterations as usize) % 5).max(2);
     let batch_size = ((input.batch_size as usize) / num_issuers).clamp(5, 50);
 
-    let mut total_issued = 0usize;
+    let mut total_issued = 0u64;
 
     for issuer_idx in 0..num_issuers {
         let issuer = Address::generate(env);
@@ -167,20 +152,13 @@ fn test_multiple_issuers_batch(
                 generate_metadata_for_batch(input.metadata_complexity, (issuer_idx as u32).wrapping_mul(1_000).wrapping_add(cred_idx as u32));
             let meta_bytes = Bytes::from_slice(env, &metadata);
 
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                client.issue_credential(&issuer, &subject, &credential_type, &meta_bytes, &None, &0u64)
-            }))
-            .is_ok()
-            {
+            if issue(env, client, &issuer, &subject, credential_type, &meta_bytes).is_some() {
                 total_issued += 1;
             }
         }
     }
 
-    // No success-rate assertion: some fuzz inputs may produce zero successful
-    // credentials (e.g. all calls rejected by rate-limiting or duplicate
-    // guards) — that is a valid contract state, not a bug.
-    let _ = all_credentials;
+    assert_eq!(client.get_credential_count(), total_issued);
 }
 
 /// Test large batch with integrity verification on a sample of issued credentials.
@@ -253,52 +231,22 @@ fn test_maximum_batch_size(
 ) {
     let issuer = Address::generate(env);
 
-    // Smaller sizes to keep fuzz runs tractable.
-    let test_sizes: [usize; 4] = [10, 25, 50, 100];
-
-    for &size in &test_sizes {
-        let mut successful = 0u64;
-        let mut failed = 0u64;
-
+    // regression: #2021 — check storage growth at each size even when
+    // the issuer exhausts its quota partway through the sequence.
+    for size in [10, 25, 50, 100] {
+        let before = client.get_credential_count();
+        let mut issued = 0;
         for i in 0..size {
             let subject = Address::generate(env);
-            let credential_type = input.type_seed.wrapping_add(i as u32).max(1);
-            let metadata = generate_metadata_for_batch(input.metadata_complexity, i as u32);
-            let meta_bytes = Bytes::from_slice(env, &metadata);
-
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                client.issue_credential(
-                    &issuer,
-                    &subject,
-                    &credential_type,
-                    &meta_bytes,
-                    &None,
-                    &0u64,
-                )
-            })) {
-                Ok(_) => {
-                    successful += 1;
-                    any_success = true;
-                }
-                Err(_) => {
-                    failed += 1;
-                    // Stop probing this size if contract is consistently refusing.
-                    if failed > (size as u64 / 2) {
-                        break;
-                    }
-                }
+            let credential_type = input.type_seed.wrapping_add(i).max(1);
+            let metadata = generate_metadata_for_batch(input.metadata_complexity, i);
+            let bytes = Bytes::from_slice(env, &metadata);
+            if issue(env, client, &issuer, &subject, credential_type, &bytes).is_some() {
+                issued += 1;
             }
         }
-
-        // Fuzz goal: confirm no unhandled panic escapes from any batch size.
-        // Success-rate thresholds are not asserted here — many fuzzer inputs
-        // legitimately produce rejections (duplicates, rate-limits, etc.) at
-        // any batch size; asserting a floor would misclassify those as crashes.
-        let _ = (successful, failed);
+        assert_eq!(client.get_credential_count(), before + issued);
     }
-
-    // At least one credential must have been successfully issued across all sizes.
-    assert!(any_success, "No credential issued across any batch size in maximum-batch test");
 }
 
 /// Generate metadata bytes with varying size and pattern.
