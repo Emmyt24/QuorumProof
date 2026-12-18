@@ -92,6 +92,16 @@ fuzz_target!(|input: BbsPlusFuzzInput| {
         }
     }
 
+    // ── 5b. Verify rejects a wrong message count ─────────────────────────────
+    // A signature is bound to the message count used during derivation; passing
+    // a different number of messages must be rejected gracefully (never panic).
+    {
+        let mut wrong_count = messages.clone();
+        wrong_count.push(Fr::from_u64(input.seed));
+        let _ = BbsSignature::verify(&vk, &wrong_count, &sig);
+    }
+=======
+
     // ── 6. Presentation creation (selective disclosure) ──────────────────────
     let all_indices: std::vec::Vec<u32> = (0..message_count as u32).collect();
     let revealed: std::vec::Vec<u32> = input
@@ -113,7 +123,7 @@ fuzz_target!(|input: BbsPlusFuzzInput| {
     } else {
         &input.nonce
     };
-    let nonce = &nonce[..nonce.len().min(64)];
+    let nonce = nonce.get(..nonce.len().min(64)).unwrap_or(nonce);
 
     let presentation = match BbsPresentation::create_presentation(
         &mut rng,
@@ -189,5 +199,19 @@ fuzz_target!(|input: BbsPlusFuzzInput| {
             // Must not panic — result (Ok or Err) is irrelevant.
             let _ = BbsPresentation::verify_presentation(&vk, &corrupt_proof, nonce);
         }
+    }
+
+    // ── 12. Truncated / extended wire bytes must be rejected gracefully ──────
+    // Exercise every prefix length of a valid encoding plus a few over-long
+    // buffers to ensure `from_bytes` never panics on boundary sizes.
+    for len in 0..bytes.len() {
+        if let Some(prefix) = bytes.get(..len) {
+            let _ = PresentationProof::from_bytes(prefix);
+        }
+    }
+    {
+        let mut extended = bytes.clone();
+        extended.extend_from_slice(&input.corrupt_bytes);
+        let _ = PresentationProof::from_bytes(&extended);
     }
 });
