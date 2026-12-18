@@ -75,18 +75,21 @@ fuzz_target!(|input: BbsPlusFuzzInput| {
     }
 
     // ── 5. Verify rejects if a message is altered ────────────────────────────
-    if messages.len() > 1 {
-        let mut tampered = messages.clone();
-        tampered[messages.len() - 1] = Fr::from_u64(input.seed.wrapping_add(1));
-        // Only assert rejection when the tampered value is actually different.
-        if tampered[messages.len() - 1] != messages[messages.len() - 1] {
-            match BbsSignature::verify(&vk, &tampered, &sig) {
-                Ok(false) => {} // expected: tampered messages must not verify
-                Ok(true) => {
-                    panic!("Tampered messages must not verify against the original signature");
-                }
-                Err(_) => {
-                    // An Err on tampered input is acceptable (graceful rejection).
+    if let Some(last) = messages.len().checked_sub(1) {
+        if messages.len() > 1 {
+            let mut tampered = messages.clone();
+            let replacement = Fr::from_u64(input.seed.wrapping_add(1));
+            // Only assert rejection when the tampered value is actually different.
+            if replacement != messages[last] {
+                tampered[last] = replacement;
+                match BbsSignature::verify(&vk, &tampered, &sig) {
+                    Ok(false) => {} // expected: tampered messages must not verify
+                    Ok(true) => {
+                        panic!("Tampered messages must not verify against the original signature");
+                    }
+                    Err(_) => {
+                        // An Err on tampered input is acceptable (graceful rejection).
+                    }
                 }
             }
         }
@@ -111,9 +114,9 @@ fuzz_target!(|input: BbsPlusFuzzInput| {
     let nonce: &[u8] = if input.nonce.is_empty() {
         b"default-nonce"
     } else {
-        &input.nonce
+        input.nonce.as_slice()
     };
-    let nonce = &nonce[..nonce.len().min(64)];
+    let nonce = nonce.get(..nonce.len().min(64)).unwrap_or(nonce);
 
     let presentation = match BbsPresentation::create_presentation(
         &mut rng,
@@ -180,12 +183,13 @@ fuzz_target!(|input: BbsPlusFuzzInput| {
     }
 
     // ── 10. Malformed bytes: from_bytes must return Err, never panic ─────────
-    let _ = PresentationProof::from_bytes(&input.corrupt_bytes);
+    // Adversarial input: any Ok/Err result is acceptable, only panics are bugs.
+    let _ = PresentationProof::from_bytes(input.corrupt_bytes.as_slice());
     let _ = PresentationProof::from_bytes(&[]);
 
     // ── 11. Malformed signature bytes: must not panic ────────────────────────
     if !input.corrupt_sig_bytes.is_empty() {
-        if let Ok(corrupt_proof) = PresentationProof::from_bytes(&input.corrupt_sig_bytes) {
+        if let Ok(corrupt_proof) = PresentationProof::from_bytes(input.corrupt_sig_bytes.as_slice()) {
             // Must not panic — result (Ok or Err) is irrelevant.
             let _ = BbsPresentation::verify_presentation(&vk, &corrupt_proof, nonce);
         }

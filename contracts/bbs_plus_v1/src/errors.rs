@@ -22,6 +22,8 @@ pub enum BbsError {
     RevocationCheckFailed,
     CurveArithmeticError,
     ProofCompositionError,
+    InvalidGeneratorCount,
+    InconsistentIndexSets,
 }
 
 impl fmt::Display for BbsError {
@@ -46,6 +48,8 @@ impl fmt::Display for BbsError {
             BbsError::RevocationCheckFailed => write!(f, "Revocation check failed"),
             BbsError::CurveArithmeticError => write!(f, "Curve arithmetic error"),
             BbsError::ProofCompositionError => write!(f, "Proof composition error"),
+            BbsError::InvalidGeneratorCount => write!(f, "Invalid generator count"),
+            BbsError::InconsistentIndexSets => write!(f, "Inconsistent revealed/hidden index sets"),
         }
     }
 }

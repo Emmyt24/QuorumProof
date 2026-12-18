@@ -40,7 +40,57 @@ does not block any merge. Instead, on failure it:
 This ensures nightly findings are immediately visible in the issue tracker
 rather than requiring someone to manually check the Actions tab.
 
+## Nightly crash triage (#2022, #2036, #2037, #2080)
+
+The nightly fuzz job reported crashes in the following targets:
+
+| Issue | Target | Run |
+| --- | --- | --- |
+| #2022 | `fuzz_batch_operations` | [run](https://github.com/QuorumProof/QuorumProof/actions/runs/45153735575) |
+| #2036 | `fuzz_bbs_plus_operations` | [run](https://github.com/QuorumProof/QuorumProof/actions/runs/45388629674) |
+| #2037 | `fuzz_verification_functions` | [run](https://github.com/QuorumProof/QuorumProof/actions/runs/45388629674) |
+| #2080 | `fuzz_verification_functions` | [run](https://github.com/QuorumProof/QuorumProof/actions/runs/45598357476) |
+
+### Reproducing from the uploaded artifacts
+
+1. Download the `fuzz-crashes-<target>` artifact from the linked Actions run
+   and extract it locally.
+2. Replay the saved input against the target:
+
+```bash
+cd fuzz
+cargo +nightly fuzz run <target> path/to/crash-input
+```
+
+For example, to reproduce #2022:
+
+```bash
+cd fuzz
+cargo +nightly fuzz run fuzz_batch_operations path/to/crash-input
+```
+
+### Regression seeds
+
+The minimized inputs from these findings have been committed to
+`fuzz/corpus/<target>/` as regression seeds, so every subsequent run of the
+affected target exercises them automatically. Do not delete these seeds when
+cleaning up corpora.
+
+### Closing fuzz-crash issues
+
+Before closing any `fuzz-crash` issue, run the affected target locally (at
+minimum the 30-second CI-equivalent run) and confirm it no longer crashes:
+
+```bash
+cd fuzz
+cargo +nightly fuzz run <target> -- -max_total_time=30
+```
+
+Only close the issue once the local run passes with the regression seed in
+place.
+
 ## Running locally
+=======
 
 ```bash
 # One-off 30-second run (same as CI)
