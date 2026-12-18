@@ -21,8 +21,13 @@ import { Router, Request, Response } from 'express';
 import { randomBytes } from 'crypto';
 import { problemJson } from '../../middleware/problemDetails.js';
 import { getPool } from '../../db.js';
+import { getBbsSigner, BbsSignerError, BbsSignerNotConfiguredError } from '../../services/bbsSigner.js';
+import { logger } from '../../services/logger.js';
 
 const router = Router();
+
+/** Signing context: scopes the BBS+ generators to this credential schema. */
+export const BBS_CONTEXT_ID = 'quorumproof-bbs-credential-v2';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -47,10 +52,30 @@ function newId(): string {
   return randomBytes(8).toString('hex');
 }
 
-function stubSignature(): string {
-  // Stub: in production this would be a real BBS+ signature from the
-  // bbs_plus_v1 contract.
-  return randomBytes(32).toString('base64');
+/**
+ * The credential schema. Every credential carries exactly these attributes,
+ * and message i in the BBS+ signature is the i-th entry. The order is part of
+ * the signed format and must not change for existing credentials.
+ */
+export const BBS_ATTRIBUTES = ['stellar_address', 'claim_type', 'metadata_hash'] as const;
+export type BbsAttribute = (typeof BBS_ATTRIBUTES)[number];
+
+/** Attribute values in signing order. */
+function attributeValuesFromInput(values: Record<BbsAttribute, string>): string[] {
+  return BBS_ATTRIBUTES.map((name) => values[name]);
+}
+
+/**
+ * Map a signer failure to a Problem Details response. Signer errors are logged
+ * server-side and never echoed to the client.
+ */
+function sendSignerFailure(res: Response, err: unknown): void {
+  if (err instanceof BbsSignerNotConfiguredError) {
+    res.status(503).json(problemJson(503, 'signer-not-configured', 'BBS+ signing is not configured on this server'));
+    return;
+  }
+  logger.error('BBS+ signer failure', { error: err instanceof Error ? err.message : String(err) });
+  res.status(503).json(problemJson(503, 'signer-unavailable', 'BBS+ signer is unavailable, try again later'));
 }
 
 function rowToCredential(row: any): BbsCredential {
@@ -97,14 +122,46 @@ router.post('/', async (req: Request, res: Response) => {
     return;
   }
 
+  // Issuance is refused without a real signer. There is no fallback signature.
+  let signer;
+  try {
+    signer = getBbsSigner();
+  } catch (err) {
+    sendSignerFailure(res, err);
+    return;
+  }
+  if (!signer) {
+    sendSignerFailure(res, new BbsSignerNotConfiguredError('BBS_SIGNER_BIN is not set'));
+    return;
+  }
+
+  let issuerPublicKey: string;
+  let signed: { signature: Buffer };
+  const messages = attributeValuesFromInput({
+    stellar_address: stellar_address.trim(),
+    claim_type: claim_type.trim(),
+    metadata_hash: metadata_hash.trim(),
+  });
+  try {
+    issuerPublicKey = await signer.issuerPublicKey();
+    // The stored issuer_key must be the key the signature verifies against.
+    if (issuer_key.trim() !== issuerPublicKey) {
+      res.status(400).json(problemJson(400, 'issuer-key-mismatch', 'issuer_key does not match the configured BBS+ issuer key'));
+      return;
+    }
+    signed = await signer.sign(BBS_CONTEXT_ID, messages);
+  } catch (err) {
+    sendSignerFailure(res, err);
+    return;
+  }
+
   const id = newId();
-  const signature = stubSignature();
 
   const { rows } = await getPool().query<any>(
     `INSERT INTO bbs_credentials (id, stellar_address, claim_type, metadata_hash, issuer_key, signature)
      VALUES ($1, $2, $3, $4, $5, $6)
      RETURNING id, stellar_address, claim_type, metadata_hash, issued_at, issuer_key, status, signature`,
-    [id, stellar_address.trim(), claim_type.trim(), metadata_hash.trim(), issuer_key.trim(), signature],
+    [id, messages[0], messages[1], messages[2], issuerPublicKey, signed.signature.toString('base64')],
   );
 
   res.status(201).json(rowToCredential(rows[0]));
