@@ -1,5 +1,5 @@
 import { Router, Request, Response } from 'express';
-import type { simulateCall as SimulateCallType } from '../soroban.js';
+import type { simulateCall as SimulateCallType, ScValArg } from '../soroban.js';
 import { getPool } from '../db.js';
 import { GraphQLResolvers } from '../services/graphqlResolvers.js';
 import { validate } from '../middleware/validate.js';
@@ -13,9 +13,9 @@ import {
 
 export type SorobanClient = {
   simulateCall: typeof SimulateCallType;
-  u64Val: (n: number | bigint) => ReturnType<typeof SimulateCallType>;
-  u32Val: (n: number) => ReturnType<typeof SimulateCallType>;
-  addressVal: (a: string) => ReturnType<typeof SimulateCallType>;
+  u64Val: (n: number | bigint) => ScValArg;
+  u32Val: (n: number) => ScValArg;
+  addressVal: (a: string) => ScValArg;
 };
 
 function serializeBigInt(value: unknown): unknown {
@@ -435,9 +435,10 @@ export function createGraphqlRouter(
   return router;
 }
 
-import { simulateCall, u64Val, addressVal } from '../soroban.js';
+import { simulateCall, u64Val, u32Val, addressVal } from '../soroban.js';
 export default createGraphqlRouter({
   simulateCall,
-  u64Val: u64Val as any,
-  addressVal: addressVal as any,
-} as SorobanClient);
+  u64Val,
+  u32Val,
+  addressVal,
+});
