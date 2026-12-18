@@ -6267,123 +6267,137 @@ mod tests_governance_1511 {
     }
 }
 
-// ===== Test-only verifiers =====
-// Heuristic verifiers that do not perform real pairing checks. They are compiled only
-// for tests and the `testutils` feature, so they never ship in a production build.
-// Kept in their own impl block because `#[contractimpl]` does not honour `cfg` on
-// individual functions.
-#[cfg(any(test, feature = "testutils"))]
-#[contractimpl]
-impl ZkVerifierContract {
-    /// Verify a ZK proof with caching and TTL support.
-    ///
-    /// This function first checks if the proof has been verified before by 
-    /// looking up the cache. If found and not expired, it returns the cached result.
-    /// Otherwise, it verifies the proof and caches the result with the specified TTL.
-    /// 
-    /// Cache keys are derived from: (credential_id, claim_type, proof_hash).
-    /// Cache entries expire after `ttl` ledgers.
-    ///
-    /// **Test-only**: like [`groth16_verify`], this verifies via the
-    /// structural/hash-binding heuristic, not real BLS12-381 pairing checks.
-    #[cfg(any(test, feature = "testutils"))]
-    pub fn verify_proof_cached(
-        env: Env,
-        admin: Address,
-        credential_id: u64,
-        claim_type: ClaimType,
-        proof: Bytes,
-        ttl: u32,
-    ) -> bool {
-        // Admin gate
-        admin.require_auth();
-        let stored_admin: Address = env.storage().instance()
-            .get(&DataKey::Admin)
-            .expect("not initialized");
-        assert!(stored_admin == admin, "unauthorized");
+/// Issue #2177: negative (unauthorized-caller) tests for the verification-key,
+/// SRS and circuit registration entry points. Each call uses valid fixture
+/// arguments, so the admin gate is the only check that can reject it.
+#[cfg(test)]
+mod tests_issue_2177 {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::{Bytes, BytesN, Env};
+    use crate::groth16_test_prover;
+    use crate::plonk_test_prover;
 
-        // Generate cache key from proof bytes, credential_id, and claim_type
-        let cache_key = Self::proof_cache_key(&env, &credential_id, &claim_type, &proof);
-
-        // Check cache first
-        if let Some(entry) = env.storage().temporary().get::<_, CacheEntry>(&cache_key) {
-            // Check if cache entry has expired
-            let current_ledger = env.ledger().sequence();
-            if current_ledger <= entry.cached_at_ledger + entry.ttl {
-                // Cache hit: increment hit counter
-                let hits: u32 = env.storage().instance().get(&DataKey::CacheHits).unwrap_or(0);
-                env.storage().instance().set(&DataKey::CacheHits, &(hits + 1));
-                return entry.result;
-            }
-        }
-
-        // Not in cache or expired, perform Groth16 verification
-        // Cache miss: increment miss counter
-        let misses: u32 = env.storage().instance().get(&DataKey::CacheMisses).unwrap_or(0);
-        env.storage().instance().set(&DataKey::CacheMisses, &(misses + 1));
-        let vk_hash: BytesN<32> = env.storage().instance()
-            .get(&DataKey::VerifyingKeyHash)
-            .expect("verifying key not set");
-        let result = groth16_verify(&env, &vk_hash, &proof);
-
-        // Cache the result with TTL
-        let entry = CacheEntry {
-            result,
-            cached_at_ledger: env.ledger().sequence(),
-            ttl,
-        };
-        env.storage().temporary().set(&cache_key, &entry);
-
-        result
+    fn setup(env: &Env) -> (ZkVerifierContractClient, Address) {
+        let contract_id = env.register_contract(None, ZkVerifierContract);
+        let client = ZkVerifierContractClient::new(env, &contract_id);
+        let admin = Address::generate(env);
+        client.initialize(&admin);
+        let vk_hash = BytesN::from_array(env, &[1u8; 32]);
+        client.set_verifying_key(&admin, &vk_hash);
+        (client, admin)
     }
 
-    /// Verify a ZK proof for a claim with caching.
-    ///
-    /// This function first checks if the proof has been verified before by 
-    /// looking up the cache. If found, it returns the cached result immediately.
-    /// Otherwise, it verifies the proof and caches the result for future calls.
-    /// 
-    /// Cache keys are derived from: (credential_id, claim_type, proof_hash).
-    /// Cache entries are stored indefinitely until explicitly cleared.
-    ///
-    /// **Test-only**: wraps [`Self::verify_proof_cached`], which uses the
-    /// structural/hash-binding heuristic, not real BLS12-381 pairing checks.
-    #[cfg(any(test, feature = "testutils"))]
-    pub fn verify_claim_with_cache(
-        env: Env,
-        admin: Address,
-        quorum_proof_id: Address,
-        credential_id: u64,
-        claim_type: ClaimType,
-        proof: Bytes,
-    ) -> bool {
-        // Use default TTL of 1000 ledgers (approximately 1 day)
-        Self::verify_proof_cached(env, admin, credential_id, claim_type, proof, 1000)
+    #[test]
+    #[should_panic(expected = "unauthorized")]
+    fn test_set_plonk_srs_non_admin_rejected() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (client, _admin) = setup(&env);
+        let fixture = plonk_test_prover::generate_valid_proof(&env, 0, 1, 7, 3, 4, 5, 6);
+        let attacker = Address::generate(&env);
+        client.set_plonk_srs(&attacker, &fixture.srs_tau_g2);
     }
 
-    /// Verify a Groth16 ZK proof anonymously using a holder commitment.
-    /// The holder_commitment binds the proof to a specific holder without
-    /// revealing their address on-chain.
-    ///
-    /// **Test-only**: like [`groth16_verify`], this verifies via the
-    /// structural/hash-binding heuristic, not real BLS12-381 pairing checks.
-    #[cfg(any(test, feature = "testutils"))]
-    pub fn verify_claim_anonymous(
-        env: Env,
-        _credential_id: u64,
-        _claim_type: ClaimType,
-        holder_commitment: Bytes,
-        proof: Bytes,
-    ) -> bool {
-        if holder_commitment.is_empty() {
-            return false;
-        }
-        let vk_hash: BytesN<32> = match env.storage().instance()
-            .get(&DataKey::VerifyingKeyHash)
-        {
-            Some(h) => h,
-            None => return false,
-        };
-        groth16_verify(&env, &vk_hash, &proof)
+    #[test]
+    #[should_panic(expected = "unauthorized")]
+    fn test_rotate_plonk_srs_non_admin_rejected() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (client, admin) = setup(&env);
+        let fixture = plonk_test_prover::generate_valid_proof(&env, 0, 1, 7, 3, 4, 5, 6);
+        client.set_plonk_srs(&admin, &fixture.srs_tau_g2);
+        let attacker = Address::generate(&env);
+        client.rotate_plonk_srs(&attacker, &fixture.srs_tau_g2);
+    }
+
+    #[test]
+    #[should_panic(expected = "unauthorized")]
+    fn test_set_plonk_verifying_key_non_admin_rejected() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (client, _admin) = setup(&env);
+        let fixture = plonk_test_prover::generate_valid_proof(&env, 0, 1, 7, 3, 4, 5, 6);
+        let attacker = Address::generate(&env);
+        client.set_plonk_verifying_key(&attacker, &fixture.vk_hash, &fixture.vk);
+    }
+
+    #[test]
+    #[should_panic(expected = "unauthorized")]
+    fn test_rotate_plonk_verifying_key_non_admin_rejected() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (client, admin) = setup(&env);
+        let fixture = plonk_test_prover::generate_valid_proof(&env, 0, 1, 7, 3, 4, 5, 6);
+        client.set_plonk_srs(&admin, &fixture.srs_tau_g2);
+        client.set_plonk_verifying_key(&admin, &fixture.vk_hash, &fixture.vk);
+        let attacker = Address::generate(&env);
+        client.rotate_plonk_verifying_key(&attacker, &fixture.vk_hash, &fixture.vk);
+    }
+
+    #[test]
+    #[should_panic(expected = "unauthorized")]
+    fn test_set_groth16_verifying_key_non_admin_rejected() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (client, _admin) = setup(&env);
+        let vk = groth16_test_prover::generate_valid_proof(&env, 1, 1);
+        let attacker = Address::generate(&env);
+        client.set_groth16_verifying_key(&attacker, &vk.vk_hash, &vk.vk);
+    }
+
+    #[test]
+    #[should_panic(expected = "unauthorized")]
+    fn test_rotate_groth16_verifying_key_non_admin_rejected() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (client, admin) = setup(&env);
+        let vk = groth16_test_prover::generate_valid_proof(&env, 1, 1);
+        client.set_groth16_verifying_key(&admin, &vk.vk_hash, &vk.vk);
+        let attacker = Address::generate(&env);
+        client.rotate_groth16_verifying_key(&attacker, &vk.vk_hash, &vk.vk);
+    }
+
+    #[test]
+    #[should_panic(expected = "unauthorized")]
+    fn test_register_constraint_system_non_admin_rejected() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (client, _admin) = setup(&env);
+        let attacker = Address::generate(&env);
+        let descriptor_hash = BytesN::from_array(&env, &[9u8; 32]);
+        client.register_constraint_system(&attacker, &descriptor_hash);
+    }
+
+    #[test]
+    #[should_panic(expected = "unauthorized")]
+    fn test_set_circuit_parameters_non_admin_rejected() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (client, _admin) = setup(&env);
+        let attacker = Address::generate(&env);
+        client.set_circuit_parameters(&attacker, &1_000u32, &Bytes::from_slice(&env, b"bls12-381"), &128u32);
+    }
+
+    #[test]
+    #[should_panic(expected = "unauthorized")]
+    fn test_set_schnorr_public_key_non_admin_rejected() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (client, _admin) = setup(&env);
+        let attacker = Address::generate(&env);
+        client.set_schnorr_public_key(&attacker, &BytesN::from_array(&env, &[7u8; 32]));
+    }
+
+    /// Positive control: the admin can perform the same registration, so the
+    /// rejections above come from the gate and not from a broken fixture.
+    #[test]
+    fn test_admin_can_register_circuit_parameters_and_constraint_system() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, admin) = setup(&env);
+        client.set_circuit_parameters(&admin, &1_000u32, &Bytes::from_slice(&env, b"bls12-381"), &128u32);
+        let id = client.register_constraint_system(&admin, &BytesN::from_array(&env, &[9u8; 32]));
+        assert!(id > 0);
     }
 }
