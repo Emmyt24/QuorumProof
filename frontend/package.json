@@ -12,6 +12,8 @@
     "test:coverage": "vitest --run --coverage"
   },
   "dependencies": {
+    "@fontsource/inter": "^5.3.2",
+    "@fontsource/jetbrains-mono": "^5.3.1",
     "@ledgerhq/hw-app-str": "^7.7.0",
     "@ledgerhq/hw-transport-webusb": "^6.29.0",
     "@sentry/react": "^8.55.2",
