@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { exportToJSON, exportToCSV, downloadFile, buildQrUrl, exportToPDF } from '../lib/exportUtils';
+import { exportToJSON, exportToCSV, downloadFile, buildQrSvg, exportToPDF } from '../lib/exportUtils';
 import type { Credential } from '../lib/contracts/quorumProof';
 
 const mockCredential: Credential = {
@@ -93,16 +93,16 @@ describe('Export Credentials', () => {
     });
   });
 
-  describe('buildQrUrl', () => {
-    it('returns a URL containing the credential id', () => {
-      const url = buildQrUrl('42', 'https://example.com');
-      expect(url).toContain('42');
-      expect(url).toContain('chart.googleapis.com');
+  describe('buildQrSvg', () => {
+    it('renders a local SVG with no external URL', () => {
+      const svg = buildQrSvg('https://app.example.com/verify?id=7');
+      expect(svg.startsWith('<svg')).toBe(true);
+      expect(svg).not.toMatch(/https?:\/\//);
+      expect(svg).not.toContain('googleapis');
     });
 
-    it('encodes the verify URL in the QR link', () => {
-      const url = buildQrUrl('7', 'https://app.example.com');
-      expect(url).toContain(encodeURIComponent('https://app.example.com/verify?id=7'));
+    it('produces different output for different payloads', () => {
+      expect(buildQrSvg('https://a.example/verify?id=1')).not.toBe(buildQrSvg('https://a.example/verify?id=2'));
     });
   });
 
@@ -130,8 +130,9 @@ describe('Export Credentials', () => {
       expect(html).toContain(mockCredential.id.toString());
       expect(html).toContain(mockCredential.subject);
       expect(html).toContain(mockCredential.issuer);
-      // QR code image present
-      expect(html).toContain('chart.googleapis.com');
+      // QR code rendered inline, not fetched from a third party
+      expect(html).toContain('<svg');
+      expect(html).not.toContain('chart.googleapis.com');
       // Verify link present
       expect(html).toContain(`/verify?id=${mockCredential.id}`);
 
