@@ -200,3 +200,151 @@ describe.skipIf(!SIGNER_BIN)('BBS+ signing with bbs_signer (#2184)', () => {
     expect(db.rows).toHaveLength(0);
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Presentations (#2185)
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('POST /api/v2/bbs-credentials/:id/present without a configured signer (#2185)', () => {
+  it('requires a presentation_context nonce before doing any work', async () => {
+    db.rows.push({
+      id: 'cred-1',
+      stellar_address: 'GABC',
+      claim_type: 'degree',
+      metadata_hash: 'h',
+      issuer_key: 'k',
+      signature: Buffer.alloc(112).toString('base64'),
+      status: 'active',
+      issued_at: new Date(),
+    });
+
+    const res = await request(app)
+      .post('/api/v2/bbs-credentials/cred-1/present')
+      .send({ disclosed_attributes: ['claim_type'] });
+
+    expect(res.status).toBe(400);
+    expect(res.body.type).toMatch(/missing-parameter/);
+  });
+});
+
+describe.skipIf(!SIGNER_BIN)('BBS+ presentations (#2185)', () => {
+  const CONTEXT_ID = 'quorumproof-bbs-credential-v2';
+  const MESSAGE_COUNT = 3;
+
+  beforeEach(() => {
+    setSignerEnv(true);
+  });
+
+  async function issueCredential(): Promise<{ id: string; issuer_key: string }> {
+    const key = await getBbsSigner()!.issuerPublicKey();
+    const res = await request(app)
+      .post('/api/v2/bbs-credentials')
+      .send({ ...credentialBody, issuer_key: key });
+    expect(res.status).toBe(201);
+    return { id: res.body.id, issuer_key: key };
+  }
+
+  async function present(id: string, body: Record<string, unknown>) {
+    return request(app).post(`/api/v2/bbs-credentials/${id}/present`).send(body);
+  }
+
+  it('discloses only the requested attributes', async () => {
+    const { id } = await issueCredential();
+    const res = await present(id, { disclosed_attributes: ['claim_type'], presentation_context: 'nonce-1' });
+
+    expect(res.status).toBe(201);
+    expect(res.body.disclosed_attributes).toEqual(['claim_type']);
+    expect(res.body.disclosed_values).toEqual({ claim_type: 'degree' });
+    // Undisclosed attributes must not appear anywhere in the response.
+    expect(res.body.stellar_address).toBeUndefined();
+    expect(res.body.metadata_hash).toBeUndefined();
+    expect(JSON.stringify(res.body)).not.toContain('GABC');
+    expect(JSON.stringify(res.body)).not.toContain('sha256:abc');
+    expect(Buffer.from(res.body.presentation_proof, 'base64').length).toBeGreaterThan(0);
+  });
+
+  it('a presentation verifies against the issuer key with the disclosed values', async () => {
+    const { id, issuer_key } = await issueCredential();
+    const res = await present(id, { disclosed_attributes: ['claim_type'], presentation_context: 'nonce-1' });
+
+    const valid = await getBbsSigner()!.verifyPresentation({
+      contextId: CONTEXT_ID,
+      publicKey: issuer_key,
+      proof: Buffer.from(res.body.presentation_proof, 'base64'),
+      presentationContext: 'nonce-1',
+      messageCount: MESSAGE_COUNT,
+      disclosed: [{ index: 1, value: 'degree' }],
+    });
+    expect(valid).toBe(true);
+  });
+
+  it('a presentation fails verification under a different presentation context', async () => {
+    const { id, issuer_key } = await issueCredential();
+    const res = await present(id, { disclosed_attributes: ['claim_type'], presentation_context: 'nonce-1' });
+
+    const valid = await getBbsSigner()!.verifyPresentation({
+      contextId: CONTEXT_ID,
+      publicKey: issuer_key,
+      proof: Buffer.from(res.body.presentation_proof, 'base64'),
+      presentationContext: 'nonce-2',
+      messageCount: MESSAGE_COUNT,
+      disclosed: [{ index: 1, value: 'degree' }],
+    });
+    expect(valid).toBe(false);
+  });
+
+  it('a presentation fails verification when a disclosed value is changed', async () => {
+    const { id, issuer_key } = await issueCredential();
+    const res = await present(id, { disclosed_attributes: ['claim_type'], presentation_context: 'nonce-1' });
+
+    const valid = await getBbsSigner()!.verifyPresentation({
+      contextId: CONTEXT_ID,
+      publicKey: issuer_key,
+      proof: Buffer.from(res.body.presentation_proof, 'base64'),
+      presentationContext: 'nonce-1',
+      messageCount: MESSAGE_COUNT,
+      disclosed: [{ index: 1, value: 'license' }],
+    });
+    expect(valid).toBe(false);
+  });
+
+  it('a presentation of every attribute verifies', async () => {
+    const { id, issuer_key } = await issueCredential();
+    const res = await present(id, {
+      disclosed_attributes: ['stellar_address', 'claim_type', 'metadata_hash'],
+      presentation_context: 'nonce-all',
+    });
+    expect(res.status).toBe(201);
+
+    const valid = await getBbsSigner()!.verifyPresentation({
+      contextId: CONTEXT_ID,
+      publicKey: issuer_key,
+      proof: Buffer.from(res.body.presentation_proof, 'base64'),
+      presentationContext: 'nonce-all',
+      messageCount: MESSAGE_COUNT,
+      disclosed: [
+        { index: 0, value: 'GABC' },
+        { index: 1, value: 'degree' },
+        { index: 2, value: 'sha256:abc' },
+      ],
+    });
+    expect(valid).toBe(true);
+  });
+
+  it('refuses to present a row whose stored signature is not a BBS+ signature', async () => {
+    db.rows.push({
+      id: 'legacy-1',
+      stellar_address: 'GABC',
+      claim_type: 'degree',
+      metadata_hash: 'h',
+      issuer_key: await getBbsSigner()!.issuerPublicKey(),
+      signature: Buffer.alloc(32, 7).toString('base64'),
+      status: 'active',
+      issued_at: new Date(),
+    });
+
+    const res = await present('legacy-1', { disclosed_attributes: ['claim_type'], presentation_context: 'n' });
+    expect(res.status).toBe(409);
+    expect(res.body.type).toMatch(/credential-signature-invalid/);
+  });
+});

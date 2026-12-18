@@ -272,8 +272,12 @@ router.get('/:id', async (req: Request, res: Response) => {
 
 // ---------------------------------------------------------------------------
 // POST /api/v2/bbs-credentials/:id/present
-// Body: { disclosed_attributes: string[] }
-// Returns a selective-disclosure presentation (stub)
+// Body: { disclosed_attributes: string[], presentation_context: string }
+//
+// Builds a BBS+ selective-disclosure proof from the stored signature. Only the
+// disclosed attributes leave the server, in the proof and in `disclosed_values`.
+// `presentation_context` is the verifier's fresh nonce; it binds the proof to
+// one session so a captured proof cannot be replayed elsewhere (Issue #2185).
 // ---------------------------------------------------------------------------
 router.post('/:id/present', async (req: Request, res: Response) => {
   const { rows } = await getPool().query<any>(
@@ -290,24 +294,77 @@ router.post('/:id/present', async (req: Request, res: Response) => {
     return;
   }
 
-  const { disclosed_attributes } = req.body as { disclosed_attributes?: unknown };
+  const { disclosed_attributes, presentation_context } = req.body as {
+    disclosed_attributes?: unknown;
+    presentation_context?: unknown;
+  };
+  if (typeof presentation_context !== 'string' || !presentation_context.trim()) {
+    res.status(400).json(problemJson(400, 'missing-parameter', 'presentation_context is required'));
+    return;
+  }
   if (!Array.isArray(disclosed_attributes) || disclosed_attributes.length === 0) {
     res.status(400).json(problemJson(400, 'missing-parameter', 'disclosed_attributes must be a non-empty array'));
     return;
   }
 
-  // Stub: real presentation would invoke the bbs_plus_v1 contract's
-  // derive_proof() function. Tracked in the ZK-IMPL issue.
-  const presentation = {
-    credential_id: credential.id,
-    stellar_address: credential.stellar_address,
-    claim_type: credential.claim_type,
-    disclosed_attributes,
-    presentation_proof: randomBytes(64).toString('base64'),
-    created_at: new Date().toISOString(),
-  };
+  const indices: number[] = [];
+  for (const name of disclosed_attributes) {
+    const index = typeof name === 'string' ? BBS_ATTRIBUTES.indexOf(name as BbsAttribute) : -1;
+    if (index < 0) {
+      res.status(400).json(problemJson(400, 'invalid-attribute', 'disclosed_attributes names an attribute that is not part of the credential'));
+      return;
+    }
+    indices.push(index);
+  }
+  const disclosedIndices = [...new Set(indices)].sort((a, b) => a - b);
 
-  res.status(201).json(presentation);
+  let signer;
+  try {
+    signer = getBbsSigner();
+  } catch (err) {
+    sendSignerFailure(res, err);
+    return;
+  }
+  if (!signer) {
+    sendSignerFailure(res, new BbsSignerNotConfiguredError('BBS_SIGNER_BIN is not set'));
+    return;
+  }
+
+  // Only a 112-byte BBS+ signature can be presented. Rows written before
+  // signing was enforced hold random bytes and cannot be proven.
+  const signature = Buffer.from(credential.signature, 'base64');
+  if (signature.length !== 112) {
+    res.status(409).json(problemJson(409, 'credential-signature-invalid', 'credential has no valid BBS+ signature and cannot be presented'));
+    return;
+  }
+
+  // Messages are rebuilt in signing order from the stored attributes.
+  const messages = BBS_ATTRIBUTES.map((name) => credential[name]);
+  let proof: Buffer;
+  try {
+    proof = await signer.present({
+      contextId: BBS_CONTEXT_ID,
+      publicKey: credential.issuer_key,
+      signature,
+      messages,
+      disclosedIndices,
+      presentationContext: presentation_context,
+    });
+  } catch (err) {
+    sendSignerFailure(res, err);
+    return;
+  }
+
+  const disclosedNames = disclosedIndices.map((i) => BBS_ATTRIBUTES[i]);
+  res.status(201).json({
+    credential_id: credential.id,
+    issuer_key: credential.issuer_key,
+    presentation_context,
+    disclosed_attributes: disclosedNames,
+    disclosed_values: Object.fromEntries(disclosedIndices.map((i) => [BBS_ATTRIBUTES[i], messages[i]])),
+    presentation_proof: proof.toString('base64'),
+    created_at: new Date().toISOString(),
+  });
 });
 
 export default router;
