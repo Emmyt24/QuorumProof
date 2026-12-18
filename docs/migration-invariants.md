@@ -159,6 +159,30 @@ The migration verification harness (see `contracts/integration_tests/src/migrati
 3. **Cache/state consistency**: Cached values have not drifted from their source-of-truth values.
 4. **Administrative continuity**: The contract remains controllable by the original admin.
 
+## Storage TTL Policy for Migration Records (Issue #2167)
+
+Persistent entries expire on the ledger unless their TTL is extended. The V1→V2
+migration (`contracts/quorum_proof/src/migration_v2.rs`) writes these persistent
+records, and each is stored through `persist_record`, which extends the entry's TTL
+right after the write:
+
+| Record | Key | Written by |
+|--------|-----|------------|
+| Schema version | `DataKeyMigrationV2::SchemaVersion` | `set_schema_version`, `rollback_migration` |
+| Migration checkpoint | `DataKeyMigrationV2::MigrationCheckpoint` | start, chunk, pause, resume, rollback |
+| Validation errors | `DataKeyMigrationV2::ValidationErrors(job_id)` | `migrate_chunk_v1_to_v2` |
+| V2 version tag | `DataKeyMigrationV2::CredentialVersionTag(credential_id)` | `transform_credential_v1_to_v2` |
+
+The policy is `extend_ttl(key, STANDARD_TTL, EXTENDED_TTL)` with the contract-wide
+constants (`STANDARD_TTL` = 16,384 ledgers threshold, `EXTENDED_TTL` = 524,288 ledgers
+target). Any new persistent record written by the migration must go through
+`persist_record` as well. A direct `persistent().set(...)` leaves the record exposed to
+expiry.
+
+Regression coverage: `contracts/quorum_proof/src/tests_issue_2167.rs` advances the ledger
+past the default persistent TTL and then reads back the version tags, checkpoint,
+schema version and validation errors.
+
 ## What the Harness Does NOT Guarantee
 
 1. **Arbitrary code correctness**: The harness only checks state before vs. after. It does not prove that the new WASM bytecode is free of logic bugs.
