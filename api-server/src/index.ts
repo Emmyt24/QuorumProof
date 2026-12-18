@@ -41,6 +41,7 @@ import { cacheControl } from './middleware/cacheControl.js';
 import walletLinkRouter from './routes/walletLink.js';
 // #1303: CORS middleware
 import { createCorsFromEnv } from './middleware/cors.js';
+import { securityHeaders } from './middleware/securityHeaders.js';
 // #1304: Adaptive rate limiter
 import { createAdaptiveRateLimiter } from './middleware/adaptiveRateLimiter.js';
 // #1566: Concurrent request limiting
@@ -91,6 +92,8 @@ if (!Number.isSafeInteger(trustProxyHops) || trustProxyHops < 0) {
   throw new Error('TRUST_PROXY_HOPS must be a non-negative integer');
 }
 app.set('trust proxy', trustProxyHops);
+// Do not advertise the framework in responses.
+app.disable('x-powered-by');
 
 // #1311: Create the HTTP server early so the graceful shutdown service can
 // reference it before httpServer.listen() is called.
@@ -112,6 +115,10 @@ const connectionPool = createConnectionPool({
 // operators can tune it without a code change.
 const DRAIN_TIMEOUT_MS = parseInt(process.env.DRAIN_TIMEOUT_MS ?? '30000', 10);
 const gracefulShutdown = createGracefulShutdown(httpServer, { drainTimeoutMs: DRAIN_TIMEOUT_MS });
+
+// #2118: Security headers (HSTS, nosniff, frame and CSP policies) on every
+// response. Mounted before CORS so preflight and error responses carry them too.
+app.use(securityHeaders);
 
 // #1303: Apply CORS before all other middleware so preflight requests are handled
 // without requiring auth. Origins are configured via CORS_ALLOWED_ORIGINS env var.
