@@ -400,6 +400,22 @@ client.transfer(&owner, &recipient, &token_id); // Error(Contract, #1)
 
 ---
 
+## ZK Verifier Contract
+
+### #1 — `NotImplemented` *(Issue #2172)*
+**Trigger:** A call to `encrypt_metadata`, `decrypt_metadata`, `compress_metadata` or `decompress_metadata`. These operations are intentionally unavailable on-chain; ledger state is publicly visible, so encryption and compression must be performed off-chain before metadata is stored (see #1416 and #1417).
+
+**Recovery:** Perform the transformation off-chain and store the result with `store_proof_metadata`.
+
+---
+
+### #2 — `NonceSpaceExhausted` *(Issue #2173)*
+**Trigger:** The monotonic proof-request nonce counter has reached `u64::MAX`, so no further proof requests can be issued (`generate_proof_request`, `generate_anonymous_proof_request`).
+
+**Recovery:** This is not expected in practice. Contact the contract admin; it requires a contract upgrade or redeployment to continue issuing requests.
+
+---
+
 ## See Also
 
 - [Architecture Overview](architecture.md)

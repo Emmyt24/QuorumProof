@@ -21,6 +21,7 @@ use bls12_381::{G1Affine, G2Affine, Scalar};
 use crate::groth16::{G1_LEN, G2_LEN, PROOF_LEN, SCALAR_LEN};
 use crate::Groth16VerifyingKey;
 use soroban_sdk::{Bytes, BytesN, Env, Vec as SVec};
+use ff::Field;
 
 /// A registered toy verifying key plus the "circuit" (IC) scalars needed to
 /// generate further proofs against it.

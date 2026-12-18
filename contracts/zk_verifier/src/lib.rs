@@ -6,8 +6,24 @@ extern crate std;
 /// Topic for admin-transfer events emitted by [`ZkVerifierContract::update_admin`].
 const TOPIC_ADMIN_TRANSFERRED: &str = "AdminTransferred";
 
-use soroban_sdk::{contract, contractimpl, contracttype, Address, Bytes, BytesN, Env, String, Vec};
+use soroban_sdk::{
+    contract, contracterror, contractimpl, contracttype, panic_with_error, Address, Bytes, BytesN,
+    Env, String, Vec,
+};
 use soroban_sdk::xdr::ToXdr;
+
+/// Typed contract errors surfaced to clients as `Error(Contract, #N)`.
+/// Codes are stable; never renumber a published variant.
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum ContractError {
+    /// Issue #2172: The operation is intentionally unavailable on-chain and must
+    /// be performed off-chain (encryption / compression of metadata).
+    NotImplemented = 1,
+    /// Issue #2173: The monotonic proof-request nonce counter reached `u64::MAX`.
+    NonceSpaceExhausted = 2,
+}
 
 mod plonk;
 mod groth16;
@@ -769,9 +785,10 @@ impl ZkVerifierContract {
             .instance()
             .get(&DataKey::ProofRequestNonceCounter)
             .unwrap_or(0u64);
-        let nonce = last
-            .checked_add(1)
-            .unwrap_or_else(|| panic!("proof request nonce space exhausted"));
+        let nonce = match last.checked_add(1) {
+            Some(n) => n,
+            None => panic_with_error!(env, ContractError::NonceSpaceExhausted),
+        };
         env.storage()
             .instance()
             .set(&DataKey::ProofRequestNonceCounter, &nonce);
@@ -1459,8 +1476,9 @@ impl ZkVerifierContract {
         _admin: Address,
         _credential_id: u64,
         _claim_type: ClaimType,
-    ) {
-        panic!("encrypt_metadata is not implemented: encryption must be performed off-chain before storing metadata. See issue #1416.");
+    ) -> Result<(), ContractError> {
+        // Issue #2172: typed error instead of aborting the invocation.
+        Err(ContractError::NotImplemented)
     }
 
     /// Decrypt metadata stub — not implemented (Issue #1416).
@@ -1474,8 +1492,9 @@ impl ZkVerifierContract {
         _admin: Address,
         _credential_id: u64,
         _claim_type: ClaimType,
-    ) -> ProofMetadata {
-        panic!("decrypt_metadata is not implemented: decryption must be performed off-chain. See issue #1416.");
+    ) -> Result<ProofMetadata, ContractError> {
+        // Issue #2172: typed error instead of aborting the invocation.
+        Err(ContractError::NotImplemented)
     }
 
     // ===== Issue #382: Metadata Compression =====
@@ -1499,8 +1518,9 @@ impl ZkVerifierContract {
         _admin: Address,
         _credential_id: u64,
         _claim_type: ClaimType,
-    ) {
-        panic!("compress_metadata is not implemented: compression must be performed off-chain before storing metadata. See issue #1417.");
+    ) -> Result<(), ContractError> {
+        // Issue #2172: typed error instead of aborting the invocation.
+        Err(ContractError::NotImplemented)
     }
 
     /// Decompress metadata stub — not implemented (Issue #1417).
@@ -1513,8 +1533,9 @@ impl ZkVerifierContract {
         _admin: Address,
         _credential_id: u64,
         _claim_type: ClaimType,
-    ) -> ProofMetadata {
-        panic!("decompress_metadata is not implemented: decompression must be performed off-chain. See issue #1417.");
+    ) -> Result<ProofMetadata, ContractError> {
+        // Issue #2172: typed error instead of aborting the invocation.
+        Err(ContractError::NotImplemented)
     }
 
     // ===== Issue #383: Proof Revocation =====
@@ -6267,123 +6288,72 @@ mod tests_governance_1511 {
     }
 }
 
-// ===== Test-only verifiers =====
-// Heuristic verifiers that do not perform real pairing checks. They are compiled only
-// for tests and the `testutils` feature, so they never ship in a production build.
-// Kept in their own impl block because `#[contractimpl]` does not honour `cfg` on
-// individual functions.
-#[cfg(any(test, feature = "testutils"))]
-#[contractimpl]
-impl ZkVerifierContract {
-    /// Verify a ZK proof with caching and TTL support.
-    ///
-    /// This function first checks if the proof has been verified before by 
-    /// looking up the cache. If found and not expired, it returns the cached result.
-    /// Otherwise, it verifies the proof and caches the result with the specified TTL.
-    /// 
-    /// Cache keys are derived from: (credential_id, claim_type, proof_hash).
-    /// Cache entries expire after `ttl` ledgers.
-    ///
-    /// **Test-only**: like [`groth16_verify`], this verifies via the
-    /// structural/hash-binding heuristic, not real BLS12-381 pairing checks.
-    #[cfg(any(test, feature = "testutils"))]
-    pub fn verify_proof_cached(
-        env: Env,
-        admin: Address,
-        credential_id: u64,
-        claim_type: ClaimType,
-        proof: Bytes,
-        ttl: u32,
-    ) -> bool {
-        // Admin gate
-        admin.require_auth();
-        let stored_admin: Address = env.storage().instance()
-            .get(&DataKey::Admin)
-            .expect("not initialized");
-        assert!(stored_admin == admin, "unauthorized");
+#[cfg(test)]
+mod tests_typed_errors_2172_2173 {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
 
-        // Generate cache key from proof bytes, credential_id, and claim_type
-        let cache_key = Self::proof_cache_key(&env, &credential_id, &claim_type, &proof);
-
-        // Check cache first
-        if let Some(entry) = env.storage().temporary().get::<_, CacheEntry>(&cache_key) {
-            // Check if cache entry has expired
-            let current_ledger = env.ledger().sequence();
-            if current_ledger <= entry.cached_at_ledger + entry.ttl {
-                // Cache hit: increment hit counter
-                let hits: u32 = env.storage().instance().get(&DataKey::CacheHits).unwrap_or(0);
-                env.storage().instance().set(&DataKey::CacheHits, &(hits + 1));
-                return entry.result;
-            }
-        }
-
-        // Not in cache or expired, perform Groth16 verification
-        // Cache miss: increment miss counter
-        let misses: u32 = env.storage().instance().get(&DataKey::CacheMisses).unwrap_or(0);
-        env.storage().instance().set(&DataKey::CacheMisses, &(misses + 1));
-        let vk_hash: BytesN<32> = env.storage().instance()
-            .get(&DataKey::VerifyingKeyHash)
-            .expect("verifying key not set");
-        let result = groth16_verify(&env, &vk_hash, &proof);
-
-        // Cache the result with TTL
-        let entry = CacheEntry {
-            result,
-            cached_at_ledger: env.ledger().sequence(),
-            ttl,
-        };
-        env.storage().temporary().set(&cache_key, &entry);
-
-        result
+    fn setup() -> (Env, ZkVerifierContractClient<'static>, Address) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, ZkVerifierContract);
+        let client = ZkVerifierContractClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+        (env, client, admin)
     }
 
-    /// Verify a ZK proof for a claim with caching.
-    ///
-    /// This function first checks if the proof has been verified before by 
-    /// looking up the cache. If found, it returns the cached result immediately.
-    /// Otherwise, it verifies the proof and caches the result for future calls.
-    /// 
-    /// Cache keys are derived from: (credential_id, claim_type, proof_hash).
-    /// Cache entries are stored indefinitely until explicitly cleared.
-    ///
-    /// **Test-only**: wraps [`Self::verify_proof_cached`], which uses the
-    /// structural/hash-binding heuristic, not real BLS12-381 pairing checks.
-    #[cfg(any(test, feature = "testutils"))]
-    pub fn verify_claim_with_cache(
-        env: Env,
-        admin: Address,
-        quorum_proof_id: Address,
-        credential_id: u64,
-        claim_type: ClaimType,
-        proof: Bytes,
-    ) -> bool {
-        // Use default TTL of 1000 ledgers (approximately 1 day)
-        Self::verify_proof_cached(env, admin, credential_id, claim_type, proof, 1000)
+    // Issue #2172: each metadata stub returns a typed error instead of aborting.
+    #[test]
+    fn test_encrypt_metadata_returns_not_implemented() {
+        let (_env, client, admin) = setup();
+        assert!(matches!(
+            client.try_encrypt_metadata(&admin, &1u64, &ClaimType::HasDegree),
+            Err(Ok(ContractError::NotImplemented))
+        ));
     }
 
-    /// Verify a Groth16 ZK proof anonymously using a holder commitment.
-    /// The holder_commitment binds the proof to a specific holder without
-    /// revealing their address on-chain.
-    ///
-    /// **Test-only**: like [`groth16_verify`], this verifies via the
-    /// structural/hash-binding heuristic, not real BLS12-381 pairing checks.
-    #[cfg(any(test, feature = "testutils"))]
-    pub fn verify_claim_anonymous(
-        env: Env,
-        _credential_id: u64,
-        _claim_type: ClaimType,
-        holder_commitment: Bytes,
-        proof: Bytes,
-    ) -> bool {
-        if holder_commitment.is_empty() {
-            return false;
-        }
-        let vk_hash: BytesN<32> = match env.storage().instance()
-            .get(&DataKey::VerifyingKeyHash)
-        {
-            Some(h) => h,
-            None => return false,
-        };
-        groth16_verify(&env, &vk_hash, &proof)
+    #[test]
+    fn test_decrypt_metadata_returns_not_implemented() {
+        let (_env, client, admin) = setup();
+        assert!(matches!(
+            client.try_decrypt_metadata(&admin, &1u64, &ClaimType::HasDegree),
+            Err(Ok(ContractError::NotImplemented))
+        ));
+    }
+
+    #[test]
+    fn test_compress_metadata_returns_not_implemented() {
+        let (_env, client, admin) = setup();
+        assert!(matches!(
+            client.try_compress_metadata(&admin, &1u64, &ClaimType::HasDegree),
+            Err(Ok(ContractError::NotImplemented))
+        ));
+    }
+
+    #[test]
+    fn test_decompress_metadata_returns_not_implemented() {
+        let (_env, client, admin) = setup();
+        assert!(matches!(
+            client.try_decompress_metadata(&admin, &1u64, &ClaimType::HasDegree),
+            Err(Ok(ContractError::NotImplemented))
+        ));
+    }
+
+    // Issue #2173: nonce exhaustion returns a typed error code instead of a raw panic.
+    #[test]
+    fn test_nonce_exhaustion_returns_typed_error() {
+        let (env, client, _admin) = setup();
+        let contract_id = client.address.clone();
+        env.as_contract(&contract_id, || {
+            env.storage()
+                .instance()
+                .set(&DataKey::ProofRequestNonceCounter, &u64::MAX);
+        });
+        let expected = soroban_sdk::Error::from_contract_error(
+            ContractError::NonceSpaceExhausted as u32,
+        );
+        let res = client.try_generate_proof_request(&1u64, &ClaimType::HasDegree);
+        assert!(matches!(res, Err(Ok(e)) if e == expected));
     }
 }
