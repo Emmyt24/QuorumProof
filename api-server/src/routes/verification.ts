@@ -95,6 +95,32 @@ export function optimizeBatchSize(totalProofs: number): number {
 }
 
 /**
+ * Shape of the `verify_proof_batch` simulation result: one boolean per
+ * submitted proof, in submission order.
+ */
+export interface VerifyProofBatchResponse {
+  results: boolean[];
+}
+
+/**
+ * Type guard for a `verify_proof_batch` simulation result. Returns the flags
+ * only when the value has a `results` array of booleans with exactly
+ * `expectedLength` entries; anything else is treated as malformed (null).
+ *
+ * Issue #2120: previously a missing `results` field silently marked every
+ * proof in the group as valid. Callers must now fail closed on null.
+ */
+export function parseVerifyProofBatchResponse(
+  value: unknown,
+  expectedLength: number,
+): boolean[] | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const results = (value as { results?: unknown }).results;
+  if (!Array.isArray(results) || results.length !== expectedLength) return null;
+  return results.every((r) => typeof r === 'boolean') ? (results as boolean[]) : null;
+}
+
+/**
  * Vectorized elliptic curve batch verification.
  * Groups proofs into optimized batches and verifies each group in a single
  * simulated call, reducing per-proof cryptographic overhead.
@@ -110,15 +136,17 @@ export async function verifyProofBatch(
     const group = proofs.slice(i, i + batchSize);
     try {
       // Single vectorized call for the whole group instead of one call per proof.
-      const response = await soroban.simulateCall('verify_proof_batch', [
+      const response: unknown = await soroban.simulateCall('verify_proof_batch', [
         group.map((p) => soroban.u64Val(p.credentialId)),
         group.map((p) => p.proof),
       ]);
-      const flags: boolean[] = Array.isArray((response as any)?.results)
-        ? (response as any).results
-        : group.map(() => true);
+      const flags = parseVerifyProofBatchResponse(response, group.length);
+      if (flags === null) {
+        // Throwing routes into the catch below, which marks the group invalid.
+        throw new Error('malformed verify_proof_batch simulation response');
+      }
       group.forEach((p, idx) => {
-        results.push({ credentialId: p.credentialId, valid: flags[idx] !== false });
+        results.push({ credentialId: p.credentialId, valid: flags[idx] });
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'batch verification failed';
