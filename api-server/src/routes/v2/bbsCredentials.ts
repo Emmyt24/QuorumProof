@@ -307,16 +307,17 @@ router.post('/:id/present', async (req: Request, res: Response) => {
     return;
   }
 
-  const indices: number[] = [];
-  for (const name of disclosed_attributes) {
-    const index = typeof name === 'string' ? BBS_ATTRIBUTES.indexOf(name as BbsAttribute) : -1;
-    if (index < 0) {
-      res.status(400).json(problemJson(400, 'invalid-attribute', 'disclosed_attributes names an attribute that is not part of the credential'));
-      return;
-    }
-    indices.push(index);
+  // Unknown names and repeated names get the same response. The body never
+  // echoes the input, so a caller learns nothing about which names exist beyond
+  // the fixed credential schema (Issue #2186).
+  const indices = disclosed_attributes.map((name) =>
+    typeof name === 'string' ? BBS_ATTRIBUTES.indexOf(name as BbsAttribute) : -1,
+  );
+  if (indices.some((i) => i < 0) || new Set(indices).size !== indices.length) {
+    res.status(400).json(problemJson(400, 'invalid-attribute', 'disclosed_attributes must name each attribute of the credential at most once'));
+    return;
   }
-  const disclosedIndices = [...new Set(indices)].sort((a, b) => a - b);
+  const disclosedIndices = [...indices].sort((a, b) => a - b);
 
   let signer;
   try {

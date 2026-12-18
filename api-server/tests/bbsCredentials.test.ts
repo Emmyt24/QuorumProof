@@ -348,3 +348,69 @@ describe.skipIf(!SIGNER_BIN)('BBS+ presentations (#2185)', () => {
     expect(res.body.type).toMatch(/credential-signature-invalid/);
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Attribute name validation (#2186)
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('POST /api/v2/bbs-credentials/:id/present attribute validation (#2186)', () => {
+  beforeEach(() => {
+    db.rows.length = 0;
+    db.rows.push({
+      id: 'cred-attr',
+      stellar_address: 'GABC',
+      claim_type: 'degree',
+      metadata_hash: 'h',
+      issuer_key: 'k',
+      signature: Buffer.alloc(112).toString('base64'),
+      status: 'active',
+      issued_at: new Date(),
+    });
+  });
+
+  async function present(disclosed: unknown[]) {
+    return request(app)
+      .post('/api/v2/bbs-credentials/cred-attr/present')
+      .send({ disclosed_attributes: disclosed, presentation_context: 'nonce' });
+  }
+
+  it('rejects a name that is not an attribute of the credential with 400', async () => {
+    const res = await present(['date_of_birth']);
+    expect(res.status).toBe(400);
+    expect(res.body.type).toMatch(/invalid-attribute/);
+  });
+
+  it('does not echo the rejected name back to the caller', async () => {
+    const res = await present(['date_of_birth']);
+    expect(JSON.stringify(res.body)).not.toContain('date_of_birth');
+  });
+
+  it('rejects a repeated attribute name with 400', async () => {
+    const res = await present(['claim_type', 'claim_type']);
+    expect(res.status).toBe(400);
+    expect(res.body.type).toMatch(/invalid-attribute/);
+  });
+
+  it('gives the same response for unknown, mis-cased, non-string and repeated names', async () => {
+    const responses = await Promise.all([
+      present(['date_of_birth']),
+      present(['Claim_Type']),
+      present([42]),
+      present(['claim_type', 'claim_type']),
+      present(['__proto__']),
+    ]);
+    for (const res of responses) {
+      expect(res.status).toBe(400);
+      expect(res.body.type).toBe(responses[0].body.type);
+      expect(res.body.title).toBe(responses[0].body.title);
+      expect(res.body.detail).toBe(responses[0].body.detail);
+    }
+  });
+
+  it('does not run the signer for an invalid request', async () => {
+    // Signer is unconfigured here; a 503 would show the signer was reached.
+    setSignerEnv(false);
+    const res = await present(['not_an_attribute']);
+    expect(res.status).toBe(400);
+  });
+});
