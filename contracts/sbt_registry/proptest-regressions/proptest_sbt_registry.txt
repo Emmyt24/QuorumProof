@@ -4,3 +4,4 @@
 #
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
+cc 0d88e41cb87d4d27c912fff9e15ca7a37a05401d6fd0ae0204e29a610c545618 # shrinks to n_mint = 2

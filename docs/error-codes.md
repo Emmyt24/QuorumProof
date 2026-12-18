@@ -400,6 +400,27 @@ client.transfer(&owner, &recipient, &token_id); // Error(Contract, #1)
 
 ---
 
+### #30 — `ContractPaused` *(SBT Registry, Issue #2174)*
+**Trigger:** A state-mutating call (`mint`, `burn_sbt`, `transfer_ownership_dual`, `transfer_sbt_via_attestor`) was made while the admin has paused the contract.
+
+**Recovery:** Wait for the admin to unpause the contract, then retry. Read-only calls are unaffected.
+
+---
+
+### #31 — `MetadataUriTooLong` *(SBT Registry, Issue #2174)*
+**Trigger:** A `metadata_uri` passed to `mint` or `set_sbt_metadata_uri` is longer than 256 bytes.
+
+**Recovery:** Shorten the URI or move the bulk of the metadata off-chain and reference it by a shorter URI.
+
+---
+
+### #32 — `MetadataUriInvalidScheme` *(SBT Registry, Issue #2174)*
+**Trigger:** A `metadata_uri` passed to `mint` or `set_sbt_metadata_uri` does not start with `https://` or `ipfs://` (case-insensitive).
+
+**Recovery:** Use an `https://` or `ipfs://` URI.
+
+---
+
 ## ZK Verifier Contract
 
 ### #1 — `NotImplemented` *(Issue #2172)*
