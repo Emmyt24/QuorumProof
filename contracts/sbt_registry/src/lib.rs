@@ -4130,6 +4130,11 @@ impl SbtRegistryContract {
                 &DataKey::MarketplaceIndex(marketplace_id.clone()),
                 &marketplace_ids,
             );
+            env.storage().persistent().extend_ttl(
+                &DataKey::MarketplaceIndex(marketplace_id.clone()),
+                STANDARD_TTL,
+                EXTENDED_TTL,
+            );
         }
 
         let mut sbt_markets: Vec<Bytes> = env
@@ -7645,5 +7650,106 @@ mod tests_governance_1511 {
         // Silence unused var warning
         let _ = qp_id;
         let _ = admin2;
+    }
+}
+
+/// Issue #2171: ledger-advance tests proving the sensitive persistent key families
+/// survive past the default persistent TTL once extended.
+///
+/// `ADVANCE` is well above the test env's default persistent TTL (4096 ledgers),
+/// so an entry written without `extend_ttl` would be archived and the read would
+/// fail. It stays below `EXTENDED_TTL`, so an extended entry must still be live.
+#[cfg(test)]
+mod tests_ttl_2171 {
+    use super::*;
+    use super::mock_quorum_proof::{QuorumProofContract, QuorumProofContractClient};
+    use soroban_sdk::testutils::{Address as _, Ledger as _};
+    use soroban_sdk::{Address, Bytes, Env};
+
+    const ADVANCE: u32 = 100_000;
+
+    fn setup(env: &Env) -> (SbtRegistryContractClient, Address, QuorumProofContractClient) {
+        env.mock_all_auths();
+        let qp_id = env.register_contract(None, QuorumProofContract);
+        let qp_client = QuorumProofContractClient::new(env, &qp_id);
+        let admin = Address::generate(env);
+        qp_client.initialize(&admin);
+        let sbt_id = env.register_contract(None, SbtRegistryContract);
+        let client = SbtRegistryContractClient::new(env, &sbt_id);
+        client.initialize(&admin, &qp_id);
+        (client, admin, qp_client)
+    }
+
+    /// Advance the ledger. Contract instances are extended first so that only the
+    /// persistent key families under test can be affected by the advance.
+    fn advance_ledger(env: &Env, contracts: &[&Address]) {
+        for id in contracts {
+            env.as_contract(id, || {
+                env.storage().instance().extend_ttl(EXTENDED_TTL, EXTENDED_TTL);
+            });
+        }
+        env.ledger()
+            .with_mut(|li| li.sequence_number += ADVANCE);
+    }
+
+    /// Mint an SBT for a fresh owner; returns (token_id, owner).
+    fn mint_for_owner(
+        env: &Env,
+        client: &SbtRegistryContractClient,
+        qp_client: &QuorumProofContractClient,
+    ) -> (u64, Address) {
+        let issuer = Address::generate(env);
+        let owner = Address::generate(env);
+        let meta = Bytes::from_slice(env, b"ipfs://meta");
+        let cred_id = qp_client.issue_credential(&issuer, &owner, &1u32, &meta, &None, &0u64);
+        let uri = Bytes::from_slice(env, b"ipfs://QmSBT");
+        (client.mint(&owner, &cred_id, &uri), owner)
+    }
+
+    // Ownership records: Token, Owner and OwnerTokens.
+    #[test]
+    fn test_ownership_records_survive_ledger_advance() {
+        let env = Env::default();
+        let (client, _admin, qp_client) = setup(&env);
+        let (token_id, owner) = mint_for_owner(&env, &client, &qp_client);
+
+        advance_ledger(&env, &[&client.address, &qp_client.address]);
+
+        assert_eq!(client.get_token(&token_id).owner, owner);
+        assert!(client.get_tokens_by_owner(&owner).contains(token_id));
+    }
+
+    // Revocation records: RevocationReason.
+    #[test]
+    fn test_revocation_record_survives_ledger_advance() {
+        let env = Env::default();
+        let (client, admin, qp_client) = setup(&env);
+        let (token_id, _owner) = mint_for_owner(&env, &client, &qp_client);
+        client.record_revocation_reason(&admin, &token_id, &Bytes::from_slice(&env, b"fraud"));
+
+        advance_ledger(&env, &[&client.address, &qp_client.address]);
+
+        let record = client.get_revocation_reason(&token_id);
+        assert_eq!(record.sbt_id, token_id);
+    }
+
+    // Clawback records: ClawbackRequest, PendingClawbackBySbt and the PendingClawbacks index.
+    #[test]
+    fn test_clawback_records_survive_ledger_advance() {
+        let env = Env::default();
+        let (client, _admin, qp_client) = setup(&env);
+        let (token_id, _owner) = mint_for_owner(&env, &client, &qp_client);
+        let issuer = Address::generate(&env);
+        let clawback_id = client.initiate_sbt_clawback(
+            &issuer,
+            &token_id,
+            &Bytes::from_slice(&env, b"reason"),
+            &3600u64,
+        );
+
+        advance_ledger(&env, &[&client.address, &qp_client.address]);
+
+        assert_eq!(client.get_clawback_request(&clawback_id).id, clawback_id);
+        assert!(client.get_pending_clawbacks().contains(clawback_id));
     }
 }
