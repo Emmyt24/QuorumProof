@@ -1,5 +1,7 @@
 use soroban_sdk::{contracttype, Env, Symbol};
 
+use crate::{EXTENDED_TTL, STANDARD_TTL};
+
 /// Semantic versioning for contracts
 #[contracttype]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -40,25 +42,47 @@ pub struct ContractVersionMetadata {
 const CONTRACT_VERSION_KEY: &str = "contract_version";
 const VERSION_HISTORY_KEY: &str = "version_history";
 
-pub fn get_contract_version(env: &Env) -> Version {
-    let key = Symbol::new(env, CONTRACT_VERSION_KEY);
+/// Issue #2168: extend the TTL of a persistent version entry.
+///
+/// Called on every write and on every read of a version record. Without it the
+/// entry expires after the default persistent TTL, and `get_contract_version`
+/// silently falls back to `Version::current()`, which hides the real version.
+fn extend_version_ttl(env: &Env, key: &Symbol) {
     env.storage()
         .persistent()
-        .get::<Symbol, Version>(&key)
-        .unwrap_or_else(|| Version::current())
+        .extend_ttl(key, STANDARD_TTL, EXTENDED_TTL);
+}
+
+pub fn get_contract_version(env: &Env) -> Version {
+    let key = Symbol::new(env, CONTRACT_VERSION_KEY);
+    match env.storage().persistent().get::<Symbol, Version>(&key) {
+        Some(version) => {
+            extend_version_ttl(env, &key);
+            version
+        }
+        None => Version::current(),
+    }
 }
 
 pub fn set_contract_version(env: &Env, version: Version) {
     let key = Symbol::new(env, CONTRACT_VERSION_KEY);
     env.storage().persistent().set(&key, &version);
+    extend_version_ttl(env, &key);
 }
 
 pub fn get_version_history(env: &Env) -> soroban_sdk::Vec<ContractVersionMetadata> {
     let key = Symbol::new(env, VERSION_HISTORY_KEY);
-    env.storage()
+    match env
+        .storage()
         .persistent()
         .get::<Symbol, soroban_sdk::Vec<ContractVersionMetadata>>(&key)
-        .unwrap_or_else(|| soroban_sdk::Vec::new(env))
+    {
+        Some(history) => {
+            extend_version_ttl(env, &key);
+            history
+        }
+        None => soroban_sdk::Vec::new(env),
+    }
 }
 
 pub fn add_version_to_history(env: &Env, version: Version, previous_version: Option<Version>) {
@@ -71,6 +95,7 @@ pub fn add_version_to_history(env: &Env, version: Version, previous_version: Opt
     history.push_back(metadata);
     let key = Symbol::new(env, VERSION_HISTORY_KEY);
     env.storage().persistent().set(&key, &history);
+    extend_version_ttl(env, &key);
 }
 
 /// Upgrade compatibility matrix
@@ -97,6 +122,7 @@ pub fn check_upgrade_compatibility(env: &Env, from: &Version, to: &Version) -> b
         .persistent()
         .get::<Symbol, soroban_sdk::Vec<UpgradeCompatibility>>(&key)
     {
+        extend_version_ttl(env, &key);
         for compat in matrix.iter() {
             if compat.from_version == *from && compat.to_version == *to {
                 return compat.is_compatible;
@@ -131,4 +157,68 @@ pub fn register_compatibility(
 
     let key = Symbol::new(env, COMPATIBILITY_MATRIX_KEY);
     env.storage().persistent().set(&key, &matrix);
+    extend_version_ttl(env, &key);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::QuorumProofContract;
+    use soroban_sdk::testutils::Ledger;
+
+    /// Advance the ledger past the default persistent TTL of the test env.
+    /// An entry that was never extended expires at this point.
+    fn advance_past_default_ttl(env: &Env) {
+        let default_ttl = env.ledger().get().min_persistent_entry_ttl;
+        env.ledger()
+            .with_mut(|li| li.sequence_number += default_ttl + 1);
+    }
+
+    /// Issue #2168: the stored version survives a ledger advance past the default TTL.
+    #[test]
+    fn version_survives_ledger_advance_past_default_ttl() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, QuorumProofContract);
+        env.as_contract(&contract_id, || {
+            set_contract_version(&env, Version::new(2, 3, 4));
+
+            advance_past_default_ttl(&env);
+
+            assert_eq!(get_contract_version(&env), Version::new(2, 3, 4));
+        });
+    }
+
+    /// Issue #2168: each upgrade re-extends the TTL, so the new version survives
+    /// even when the previous write would already have expired.
+    #[test]
+    fn upgrade_reextends_version_ttl() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, QuorumProofContract);
+        env.as_contract(&contract_id, || {
+            set_contract_version(&env, Version::new(1, 0, 0));
+
+            advance_past_default_ttl(&env);
+            set_contract_version(&env, Version::new(1, 1, 0));
+
+            advance_past_default_ttl(&env);
+
+            assert_eq!(get_contract_version(&env), Version::new(1, 1, 0));
+        });
+    }
+
+    /// Issue #2168: version history survives a ledger advance past the default TTL.
+    #[test]
+    fn version_history_survives_ledger_advance_past_default_ttl() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, QuorumProofContract);
+        env.as_contract(&contract_id, || {
+            add_version_to_history(&env, Version::new(1, 0, 0), None);
+
+            advance_past_default_ttl(&env);
+
+            let history = get_version_history(&env);
+            assert_eq!(history.len(), 1);
+            assert_eq!(history.get(0).unwrap().version, Version::new(1, 0, 0));
+        });
+    }
 }
