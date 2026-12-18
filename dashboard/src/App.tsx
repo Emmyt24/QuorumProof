@@ -75,6 +75,17 @@ const mockCredentials: Credential[] = [
   },
 ]
 
+const KNOWN_CREDENTIAL_IDS: ReadonlySet<string> = new Set(
+  mockCredentials.map((credential) => credential.id),
+)
+
+/**
+ * Only IDs of credentials in the list may be selected. Anything else is ignored.
+ */
+function isKnownCredentialId(id: string): boolean {
+  return KNOWN_CREDENTIAL_IDS.has(id)
+}
+
 /**
  * Mock data for attestors
  */
@@ -128,6 +139,7 @@ function App() {
                 <CredentialCard
                   credential={credential}
                   onNavigate={(id: string) => {
+                    if (!isKnownCredentialId(id)) return
                     setSelectedId(id)
                     setShowAttestation(true)
                     console.log('Navigating to credential:', id)
