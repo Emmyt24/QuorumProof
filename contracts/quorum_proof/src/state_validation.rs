@@ -346,7 +346,7 @@ mod ttl_tests {
             let alerts = get_state_alerts(&env);
             assert_eq!(alerts.len(), 1);
             assert_eq!(
-                alerts.get(0).unwrap(),
+                alerts.get(0).expect("alert 0 must exist"),
                 String::from_str(&env, "credential count mismatch")
             );
         });

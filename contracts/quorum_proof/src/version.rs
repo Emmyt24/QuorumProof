@@ -218,7 +218,7 @@ mod tests {
 
             let history = get_version_history(&env);
             assert_eq!(history.len(), 1);
-            assert_eq!(history.get(0).unwrap().version, Version::new(1, 0, 0));
+            assert_eq!(history.get(0).expect("entry 0 must exist").version, Version::new(1, 0, 0));
         });
     }
 }
