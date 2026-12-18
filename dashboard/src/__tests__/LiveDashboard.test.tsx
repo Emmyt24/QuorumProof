@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest'
-import { render, screen, fireEvent, act } from '@testing-library/react'
+import { render, screen, act } from '@testing-library/react'
 import { getWebSocketUrl, LiveDashboard, calcBackoff } from '../components/LiveDashboard'
 
 // ---------------------------------------------------------------------------
