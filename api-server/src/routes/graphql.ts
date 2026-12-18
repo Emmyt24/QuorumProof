@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import type { simulateCall as SimulateCallType } from '../soroban.js';
 import { getPool } from '../db.js';
 import { GraphQLResolvers } from '../services/graphqlResolvers.js';
+import { graphqlComplexity, maxGraphqlDepth } from '../services/graphqlSchema.js';
 import { validate } from '../middleware/validate.js';
 
 const DEFAULT_MAX_OPERATION_SIZE = 16_384;
@@ -161,26 +162,13 @@ function parseOperations(query: string): Array<{
   return ops;
 }
 
-function maxGraphqlDepth(query: string): number {
-  let depth = 0;
-  let maxDepth = 0;
-  for (const char of query) {
-    if (char === '{') {
-      depth += 1;
-      maxDepth = Math.max(maxDepth, depth);
-    } else if (char === '}') {
-      depth = Math.max(0, depth - 1);
-    }
-  }
-  return maxDepth;
-}
-
 export function createGraphqlRouter(
   soroban: SorobanClient,
   subscriptionStore: GraphQLSubscriptionStore = createDefaultGraphqlSubscriptionStore(),
 ) {
   const router = Router();
   const maxDepth = parseInt(process.env.GRAPHQL_MAX_DEPTH ?? '8', 10);
+  const maxComplexity = parseInt(process.env.GRAPHQL_MAX_COMPLEXITY ?? '100', 10);
   const parsedMaxOperationSize = parseInt(
     process.env.GRAPHQL_MAX_OPERATION_SIZE ?? String(DEFAULT_MAX_OPERATION_SIZE),
     10,
@@ -271,6 +259,14 @@ export function createGraphqlRouter(
     const depth = maxGraphqlDepth(query);
     if (Number.isFinite(maxDepth) && depth > maxDepth) {
       res.status(400).json({ errors: [{ message: `query depth ${depth} exceeds max depth ${maxDepth}` }] });
+      return;
+    }
+
+    const complexity = graphqlComplexity(query);
+    if (Number.isFinite(maxComplexity) && complexity > maxComplexity) {
+      res.status(400).json({
+        errors: [{ message: `query complexity ${complexity} exceeds max complexity ${maxComplexity}` }],
+      });
       return;
     }
 
