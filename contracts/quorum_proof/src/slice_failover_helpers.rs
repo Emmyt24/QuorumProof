@@ -2,7 +2,58 @@
 /// Issue #1597: Add Slice Failover and Redundancy
 
 use soroban_sdk::{Address, Env, Vec};
-use crate::slice_failover::{FailoverState, FailoverStateMachine, FailoverStateTransition, Reason};
+use crate::slice_failover::{BackupAttestor, FailoverState, FailoverStateMachine, FailoverStateTransition, Reason};
+
+/// Choose the standby attestor that takes over for an unavailable primary.
+///
+/// Rule (Issue #2183):
+/// 1. Only active backups are eligible.
+/// 2. The backup must be registered for a primary that is in `unavailable`.
+/// 3. The backup's own address must not be in `unavailable`, otherwise
+///    failover would swap one unavailable member for another.
+/// 4. The lowest `priority` value wins (lower = higher priority). Ties are
+///    broken by the lowest `id`, so the choice is deterministic.
+///
+/// Returns `None` when no eligible standby exists.
+pub fn select_standby(
+    backups: &[BackupAttestor],
+    unavailable: &[Address],
+) -> Option<BackupAttestor> {
+    backups
+        .iter()
+        .filter(|b| {
+            b.active
+                && unavailable.contains(&b.primary_attestor)
+                && !unavailable.contains(&b.backup_address)
+        })
+        .min_by(|a, b| a.priority.cmp(&b.priority).then(a.id.cmp(&b.id)))
+        .cloned()
+}
+
+/// Number of active quorum members after failover.
+///
+/// Each activated standby replaces exactly one unavailable member, so the
+/// number of standbys that count is capped at `unavailable`. The result never
+/// exceeds `total_members`.
+pub fn active_members_after_failover(
+    total_members: u32,
+    unavailable: u32,
+    activated_standbys: u32,
+) -> u32 {
+    let remaining = total_members.saturating_sub(unavailable);
+    let replaced = activated_standbys.min(unavailable);
+    remaining.saturating_add(replaced).min(total_members)
+}
+
+/// Whether failover keeps the quorum at or above its threshold.
+pub fn failover_preserves_quorum(
+    total_members: u32,
+    unavailable: u32,
+    activated_standbys: u32,
+    quorum_threshold: u32,
+) -> bool {
+    active_members_after_failover(total_members, unavailable, activated_standbys) >= quorum_threshold
+}
 
 /// Determine if failover should be triggered based on unavailable attestors
 pub fn should_trigger_failover(
