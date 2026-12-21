@@ -1,3 +1,4 @@
+import QRCode from 'qrcode';
 import type { Credential } from './contracts/quorumProof';
 import { credTypeLabel, formatTimestamp } from './credentialUtils';
 
@@ -52,12 +53,35 @@ export function downloadFile(content: string, filename: string, mimeType: string
   URL.revokeObjectURL(url);
 }
 
-export function buildQrUrl(credentialId: string, baseUrl = window.location.origin): string {
-  const verifyUrl = encodeURIComponent(`${baseUrl}/verify?id=${credentialId}`);
-  return `https://chart.googleapis.com/chart?cht=qr&chs=300x300&chl=${verifyUrl}`;
+/**
+ * Renders a QR code for `data` as an inline SVG string. The code is generated
+ * locally, so the verification URL never leaves the browser.
+ */
+export function buildQrSvg(data: string): string {
+  const quietZone = 2;
+  const { modules } = QRCode.create(data, { errorCorrectionLevel: 'M' });
+  const size = modules.size;
+  const total = size + quietZone * 2;
+
+  const darkCells: string[] = [];
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      if (modules.get(x, y)) {
+        darkCells.push(`M${x + quietZone} ${y + quietZone}h1v1h-1z`);
+      }
+    }
+  }
+
+  return `<svg viewBox="0 0 ${total} ${total}" width="140" height="140" role="img" aria-label="QR code for credential verification" shape-rendering="crispEdges"><rect width="${total}" height="${total}" fill="#ffffff"/><path fill="#000000" d="${darkCells.join('')}"/></svg>`;
 }
 
-function credentialTemplate(credential: Credential, id: string, qrUrl: string, verifyUrl: string): string {
+function credentialTemplate(
+  credential: Credential,
+  id: string,
+  qrSvg: string,
+  verifyUrl: string,
+  fontCss: string,
+): string {
   const isRevoked = credential.revoked;
   const typeLabel = credTypeLabel(credential.credential_type);
   const metadataHex = Buffer.from(credential.metadata_hash).toString('hex');
@@ -69,10 +93,8 @@ function credentialTemplate(credential: Credential, id: string, qrUrl: string, v
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>QuorumProof Credential #${id}</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
   <style>
+    ${fontCss}
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body {
       font-family: 'Inter', -apple-system, sans-serif;
@@ -161,7 +183,7 @@ function credentialTemplate(credential: Credential, id: string, qrUrl: string, v
       border-radius: 12px;
       border: 1px solid #334155;
     }
-    .qr-section img {
+    .qr-section svg {
       width: 140px;
       height: 140px;
       border-radius: 8px;
@@ -296,7 +318,7 @@ function credentialTemplate(credential: Credential, id: string, qrUrl: string, v
       </div>
 
       <div class="qr-section">
-        <img src="${qrUrl}" alt="QR Code for credential verification" />
+        ${qrSvg}
         <div class="qr-info">
           <h3>On-Chain Verification</h3>
           <p>
@@ -328,12 +350,14 @@ function credentialTemplate(credential: Credential, id: string, qrUrl: string, v
 </html>`;
 }
 
-export function exportToPDF(credential: Credential, baseUrl = window.location.origin): void {
+export async function exportToPDF(credential: Credential, baseUrl = window.location.origin): Promise<void> {
   const id = credential.id.toString();
-  const qrUrl = buildQrUrl(id, baseUrl);
   const verifyUrl = `${baseUrl}/verify?id=${id}`;
+  const qrSvg = buildQrSvg(verifyUrl);
+  // Loaded on demand so the font data is only fetched when a PDF is exported
+  const { exportFontFaceCss } = await import('./exportFonts');
 
-  const html = credentialTemplate(credential, id, qrUrl, verifyUrl);
+  const html = credentialTemplate(credential, id, qrSvg, verifyUrl, exportFontFaceCss());
 
   const blob = new Blob([html], { type: 'text/html' });
   const url = URL.createObjectURL(blob);
@@ -354,10 +378,10 @@ export function exportCredentials(
     downloadFile(content, `credentials-${timestamp}.csv`, 'text/csv');
   } else if (format === 'pdf') {
     if (credentials.length === 1) {
-      exportToPDF(credentials[0]);
+      void exportToPDF(credentials[0]);
     } else {
       credentials.forEach((cred, i) => {
-        setTimeout(() => exportToPDF(cred), i * 300);
+        setTimeout(() => void exportToPDF(cred), i * 300);
       });
     }
   }
