@@ -1,5 +1,7 @@
 use soroban_sdk::{contracttype, Bytes, Env, String, Symbol, Vec};
 
+use crate::{EXTENDED_TTL, STANDARD_TTL};
+
 /// State validation result
 #[contracttype]
 #[derive(Clone, Debug)]
@@ -45,6 +47,17 @@ pub const MAX_STATE_ALERTS: u32 = 50;
 const STATE_VALIDATION_LOG_KEY: &str = "state_validation_log";
 const STATE_CHECKPOINT_KEY: &str = "state_checkpoint";
 const STATE_ALERTS_KEY: &str = "state_alerts";
+
+/// Issue #2169: extend the TTL of a persistent validation record.
+///
+/// Called on every write, and on every read of a record that exists. The
+/// validation log, checkpoint and alert log are otherwise dropped at the default
+/// persistent TTL, and the alert log would be lost without any error.
+fn extend_validation_ttl(env: &Env, key: &Symbol) {
+    env.storage()
+        .persistent()
+        .extend_ttl(key, STANDARD_TTL, EXTENDED_TTL);
+}
 
 /// Validate contract state consistency
 pub fn validate_state(env: &Env) -> ValidationResult {
@@ -117,27 +130,36 @@ pub fn log_validation(env: &Env, result: &ValidationResult) {
     } else {
         env.storage().persistent().set(&key, &log);
     }
+    extend_validation_ttl(env, &key);
 }
 
 /// Get validation history
 pub fn get_validation_history(env: &Env) -> Vec<ValidationResult> {
     let key = Symbol::new(env, STATE_VALIDATION_LOG_KEY);
-    env.storage()
-        .persistent()
-        .get(&key)
-        .unwrap_or_else(|| Vec::new(env))
+    match env.storage().persistent().get::<Symbol, Vec<ValidationResult>>(&key) {
+        Some(history) => {
+            extend_validation_ttl(env, &key);
+            history
+        }
+        None => Vec::new(env),
+    }
 }
 
 /// Store state checkpoint
 pub fn store_checkpoint(env: &Env, checkpoint: &StateCheckpoint) {
     let key = Symbol::new(env, STATE_CHECKPOINT_KEY);
     env.storage().persistent().set(&key, checkpoint);
+    extend_validation_ttl(env, &key);
 }
 
 /// Get last checkpoint
 pub fn get_last_checkpoint(env: &Env) -> Option<StateCheckpoint> {
     let key = Symbol::new(env, STATE_CHECKPOINT_KEY);
-    env.storage().persistent().get(&key)
+    let checkpoint: Option<StateCheckpoint> = env.storage().persistent().get(&key);
+    if checkpoint.is_some() {
+        extend_validation_ttl(env, &key);
+    }
+    checkpoint
 }
 
 /// Detect state corruption by comparing with checkpoint
@@ -218,6 +240,7 @@ pub fn alert_on_inconsistency(env: &Env, message: &str) {
     }
 
     env.storage().persistent().set(&key, &log);
+    extend_validation_ttl(env, &key);
 
     // Emit a contract event so external monitoring is notified immediately,
     // independent of the bounded on-chain ring buffer.
@@ -238,6 +261,10 @@ pub fn get_state_alerts(env: &Env) -> Vec<String> {
             head: 0,
             count: 0,
         });
+
+    if env.storage().persistent().has(&key) {
+        extend_validation_ttl(env, &key);
+    }
 
     let mut out = Vec::new(env);
     let cap = log.buffer.len();
@@ -289,5 +316,56 @@ mod tests {
         for i in 30..MAX_STATE_ALERTS {
             assert_eq!(alerts.get(i).unwrap(), String::from_str(&env, "new"));
         }
+    }
+}
+
+/// Issue #2169: validation records must survive a ledger advance past the default TTL.
+#[cfg(test)]
+mod ttl_tests {
+    use super::*;
+    use crate::QuorumProofContract;
+    use soroban_sdk::testutils::Ledger;
+
+    /// Advance the ledger past the default persistent TTL of the test env.
+    /// A record that was never extended expires at this point.
+    fn advance_past_default_ttl(env: &Env) {
+        let default_ttl = env.ledger().get().min_persistent_entry_ttl;
+        env.ledger()
+            .with_mut(|li| li.sequence_number += default_ttl + 1);
+    }
+
+    #[test]
+    fn alert_log_entry_survives_ledger_advance() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, QuorumProofContract);
+        env.as_contract(&contract_id, || {
+            alert_on_inconsistency(&env, "credential count mismatch");
+
+            advance_past_default_ttl(&env);
+
+            let alerts = get_state_alerts(&env);
+            assert_eq!(alerts.len(), 1);
+            assert_eq!(
+                alerts.get(0).expect("alert 0 must exist"),
+                String::from_str(&env, "credential count mismatch")
+            );
+        });
+    }
+
+    #[test]
+    fn checkpoint_survives_ledger_advance() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, QuorumProofContract);
+        env.as_contract(&contract_id, || {
+            let checkpoint = create_checkpoint(&env, 3, 2, 1);
+            store_checkpoint(&env, &checkpoint);
+
+            advance_past_default_ttl(&env);
+
+            let stored = get_last_checkpoint(&env).expect("checkpoint must survive");
+            assert_eq!(stored.credential_count, 3);
+            assert_eq!(stored.slice_count, 2);
+            assert_eq!(stored.attestation_count, 1);
+        });
     }
 }

@@ -1,4 +1,5 @@
 import { Router, Request, Response } from 'express';
+import { StrKey } from '@stellar/stellar-sdk';
 import { prepareCalls, simulateCall, u64Val, addressVal } from '../soroban.js';
 import { metricsStore } from '../services/metrics.js';
 import { AvailabilityStore, MemoryAvailabilityStore } from "../stores/availability-store";
@@ -13,6 +14,22 @@ function serializeBigInt(value: unknown): unknown {
     );
   }
   return value;
+}
+
+const U64_MAX = 18446744073709551615n;
+
+/**
+ * Parses a credential ID for batch operations. Only canonical positive
+ * integer strings are accepted (no sign, no leading zeros, no numbers, no
+ * trailing text), and the value must fit in a u64.
+ */
+function positiveCredentialId(value: unknown, label: string): bigint {
+  if (typeof value !== 'string' || !/^[1-9]\d*$/.test(value)) {
+    throw new Error(`${label} must be a positive integer string`);
+  }
+  const parsed = BigInt(value);
+  if (parsed > U64_MAX) throw new Error(`${label} exceeds the maximum credential ID`);
+  return parsed;
 }
 
 function positiveU64(value: unknown, label: string): bigint {
@@ -125,6 +142,11 @@ router.post('/batch-attest', async (req: Request, res: Response) => {
     return;
   }
 
+  if (!StrKey.isValidEd25519PublicKey(attestor)) {
+    res.status(400).json({ error: 'attestor must be a valid Stellar account address' });
+    return;
+  }
+
   if (credential_ids.length > 50) {
     res.status(400).json({ error: 'Maximum 50 credentials per batch' });
     return;
@@ -133,7 +155,7 @@ router.post('/batch-attest', async (req: Request, res: Response) => {
   let credentialIds: bigint[];
   let sliceId: bigint;
   try {
-    credentialIds = credential_ids.map((id: unknown, index: number) => positiveU64(id, `credential_ids[${index}]`));
+    credentialIds = credential_ids.map((id: unknown, index: number) => positiveCredentialId(id, `credential_ids[${index}]`));
     sliceId = positiveU64(slice_id, 'slice_id');
   } catch (err: unknown) {
     res.status(400).json({ error: err instanceof Error ? err.message : String(err) });

@@ -1,13 +1,13 @@
-import type { simulateCall as SimulateCallType } from '../soroban.js';
+import type { simulateCall as SimulateCallType, ScValArg } from '../soroban.js';
 import { credentialTieringService } from './credentialTiering.js';
 import { credentialRedemptionService } from './credentialRedemption.js';
 import { SearchIndex, type SearchOptions, type CredentialRecord as SearchCredentialRecord, type SearchResult } from '../searchIndex.js';
 
 export type SorobanClient = {
   simulateCall: typeof SimulateCallType;
-  u64Val: (n: number | bigint) => unknown;
-  u32Val: (n: number) => unknown;
-  addressVal: (a: string) => unknown;
+  u64Val: (n: number | bigint) => ScValArg;
+  u32Val: (n: number) => ScValArg;
+  addressVal: (a: string) => ScValArg;
 };
 
 type GraphQLVariables = Record<string, unknown>;
@@ -75,7 +75,7 @@ export class GraphQLResolvers {
     const numId = parseInt(String(id), 10);
     if (!Number.isInteger(numId) || numId <= 0) throw new Error('id must be a positive integer');
 
-    const cred = await this.ctx.soroban.simulateCall('get_credential', [this.ctx.soroban.u64Val(numId) as any]);
+    const cred = await this.ctx.soroban.simulateCall('get_credential', [this.ctx.soroban.u64Val(numId)]);
     const serialized = serializeBigInt(cred);
 
     const tier = await credentialTieringService.getTier(numId);
@@ -98,7 +98,7 @@ export class GraphQLResolvers {
         try {
           const numId = parseInt(String(id), 10);
           if (!Number.isInteger(numId) || numId <= 0) return null;
-          const cred = await this.ctx.soroban.simulateCall('get_credential', [this.ctx.soroban.u64Val(numId) as any]);
+          const cred = await this.ctx.soroban.simulateCall('get_credential', [this.ctx.soroban.u64Val(numId)]);
           const serialized = serializeBigInt(cred);
 
           const tier = await credentialTieringService.getTier(numId);
@@ -173,7 +173,7 @@ export class GraphQLResolvers {
     const numId = parseInt(String(id), 10);
     if (!Number.isInteger(numId) || numId <= 0) throw new Error('id must be a positive integer');
 
-    const slice = await this.ctx.soroban.simulateCall('get_slice', [this.ctx.soroban.u64Val(numId) as any]);
+    const slice = await this.ctx.soroban.simulateCall('get_slice', [this.ctx.soroban.u64Val(numId)]);
     return serializeBigInt(slice);
   }
 
@@ -186,7 +186,7 @@ export class GraphQLResolvers {
     const address = args['address'];
     if (!address || typeof address !== 'string') throw new Error('attestorReputation requires address argument');
 
-    const score = await this.ctx.soroban.simulateCall('get_attestor_reputation', [this.ctx.soroban.addressVal(address) as any]);
+    const score = await this.ctx.soroban.simulateCall('get_attestor_reputation', [this.ctx.soroban.addressVal(address)]);
     const scoreNum = typeof score === 'bigint' ? Number(score) : (typeof score === 'number' ? score : 0);
     return { address, score: scoreNum };
   }

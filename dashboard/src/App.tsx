@@ -130,7 +130,6 @@ function App() {
                   onNavigate={(id: string) => {
                     setSelectedId(id)
                     setShowAttestation(true)
-                    console.log('Navigating to credential:', id)
                   }}
                 />
               </div>
@@ -154,7 +153,6 @@ function App() {
               threshold={{ signed: 2, required: 3 }}
               connectedWalletAddress="0x742d35Cc6634C0532925a3b844Bc9e7595f42D74"
               onAttest={async (credentialId: string) => {
-                console.log('Attesting credential:', credentialId)
                 // Simulate blockchain interaction
                 await new Promise((resolve) => setTimeout(resolve, 2000))
               }}
