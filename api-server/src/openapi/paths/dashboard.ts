@@ -69,7 +69,12 @@ export const dashboardPaths: PathsFragment = {
           'application/json': {
             schema: {
               type: 'object',
-              properties: { credential_id: { type: 'string' }, reason: { type: 'string' }, evidence_hash: { type: 'string' } },
+              additionalProperties: false,
+              properties: {
+                credential_id: { type: 'string', minLength: 1, maxLength: 128 },
+                reason: { type: 'string', minLength: 1, maxLength: 2000 },
+                evidence_hash: { type: 'string', maxLength: 256 },
+              },
               required: ['credential_id', 'reason'],
             },
           },
@@ -77,7 +82,7 @@ export const dashboardPaths: PathsFragment = {
       },
       responses: {
         '201': { description: 'Created.', content: { 'application/json': { schema: { type: 'object', additionalProperties: true } } } },
-        '400': { description: 'Missing credential_id or reason.', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
+        '400': { description: 'Invalid payload: missing required fields, oversized strings, or unknown fields.', content: { 'application/problem+json': { schema: { $ref: '#/components/schemas/ProblemDetailsResponse' } } } },
         '401': unauthorized,
       },
     },
@@ -107,11 +112,12 @@ export const dashboardPaths: PathsFragment = {
           'application/json': {
             schema: {
               type: 'object',
+              additionalProperties: false,
               properties: {
-                credential_id: { type: 'string' },
-                accessed_by: { type: 'string' },
-                reason: { type: 'string' },
-                duration_seconds: { type: 'number' },
+                credential_id: { type: 'string', minLength: 1, maxLength: 128 },
+                accessed_by: { type: 'string', minLength: 1, maxLength: 256 },
+                reason: { type: 'string', minLength: 1, maxLength: 2000 },
+                duration_seconds: { type: 'number', minimum: 0 },
               },
               required: ['credential_id', 'accessed_by', 'reason'],
             },
@@ -120,7 +126,7 @@ export const dashboardPaths: PathsFragment = {
       },
       responses: {
         '201': { description: 'Logged.', content: { 'application/json': { schema: { type: 'object', additionalProperties: true } } } },
-        '400': { description: 'Missing required fields.', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
+        '400': { description: 'Invalid payload: missing required fields, oversized strings, or unknown fields.', content: { 'application/problem+json': { schema: { $ref: '#/components/schemas/ProblemDetailsResponse' } } } },
       },
     },
   },

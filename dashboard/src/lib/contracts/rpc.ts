@@ -61,6 +61,8 @@ export async function invokeContract<T = unknown>({
   args = [],
   source,
 }: InvokeParams): Promise<T> {
+  assertValidContractId(contractId)
+
   const body = {
     jsonrpc: '2.0',
     id: 1,
@@ -94,6 +96,19 @@ export async function invokeContract<T = unknown>({
 }
 
 // ── Internal helpers ─────────────────────────────────────────────────────────
+
+/**
+ * Rejects any contract ID that is not a valid Soroban contract address (`C...`).
+ * This catches misconfigured env vars (e.g. an account `G...` address or an
+ * empty string) before a request is sent, with a clear error.
+ */
+export function assertValidContractId(contractId: string): void {
+  if (typeof contractId !== 'string' || !StrKey.isValidContract(contractId)) {
+    throw new Error(
+      `Invalid contract ID "${String(contractId)}": expected a Soroban contract address (C...)`,
+    )
+  }
+}
 
 /**
  * Builds an unsigned Soroban invocation transaction and encodes its envelope

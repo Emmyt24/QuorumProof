@@ -33165,6 +33165,10 @@ mod tests_issue_1730;
 #[path = "tests_issue_1731.rs"]
 mod tests_issue_1731;
 
+#[cfg(test)]
+#[path = "tests_issue_2167.rs"]
+mod tests_issue_2167;
+
 mod circuit_breaker;
 mod migration;
 mod state_metrics;

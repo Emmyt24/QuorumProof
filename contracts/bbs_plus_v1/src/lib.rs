@@ -142,9 +142,9 @@ mod integration_tests {
         let witnesses = epoch.reissue_all(&acc).unwrap();
         let alice_witness = witnesses.get(&alice.to_bytes()).unwrap();
         let proof =
-            NonRevocationProof::create(&mut rng, alice_witness, &acc.vk, b"epoch-1-check")
+            NonRevocationProof::create(&mut rng, alice_witness, 1, &acc.vk, b"epoch-1-check")
                 .unwrap();
-        assert!(proof.verify(&acc.vk, b"epoch-1-check").unwrap());
+        assert!(proof.verify(&acc.vk, b"epoch-1-check", 1).unwrap());
 
         // Revoke Alice; next epoch's witness set no longer contains her.
         epoch.revoke(&alice);

@@ -1171,6 +1171,9 @@ impl ZkVerifierContract {
         assert!(!env.storage().instance().has(&DataKey::Admin), "already initialized");
         admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
+        // Issue #2170: the contract instance itself must not archive while the
+        // proof-hash registry (persistent) is in use.
+        env.storage().instance().extend_ttl(16_384, 524_288);
     }
 
     // ── Issue #1511: Governance — admin transfer ─────────────────────────────
@@ -2431,6 +2434,18 @@ fn require_registrar_or_admin(env: &Env, caller: &Address) {
     assert!(is_admin || is_registrar, "unauthorized");
 }
 
+/// Issue #2170: extend the TTL of a persistent proof-hash registry key.
+///
+/// Persistent registry keys are `ProofHashCount` and `ProofHashAt(index)`. Each
+/// is extended on write and on read, so a registered hash cannot expire while its
+/// revocation status is still live. Threshold and target match the instance TTL
+/// policy used elsewhere in this contract (16_384 / 524_288 ledgers).
+fn extend_registry_key(env: &Env, key: &DataKey) {
+    env.storage()
+        .persistent()
+        .extend_ttl(key, 16_384, 524_288);
+}
+
 #[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
@@ -2760,6 +2775,7 @@ impl ZkVerifierContract {
         // Record as not-yet-revoked
         env.storage().instance()
             .set(&DataKey::ProofRevocationStatus(proof_hash.clone()), &false);
+        env.storage().instance().extend_ttl(16_384, 524_288);
 
         // Append to the registry: one persistent entry per index.
         let count: u32 = env.storage().persistent()
@@ -2767,32 +2783,39 @@ impl ZkVerifierContract {
             .unwrap_or(0);
         let index_key = DataKey::ProofHashAt(count);
         env.storage().persistent().set(&index_key, &proof_hash);
-        env.storage().persistent().extend_ttl(&index_key, 16_384, 524_288);
+        extend_registry_key(&env, &index_key);
         env.storage().persistent().set(&DataKey::ProofHashCount, &(count + 1));
-        env.storage().persistent()
-            .extend_ttl(&DataKey::ProofHashCount, 16_384, 524_288);
+        extend_registry_key(&env, &DataKey::ProofHashCount);
     }
 
     /// Number of proof hashes in the registry.
     pub fn get_proof_hash_count(env: Env) -> u32 {
-        env.storage().persistent()
-            .get(&DataKey::ProofHashCount)
-            .unwrap_or(0)
+        match env.storage().persistent().get::<_, u32>(&DataKey::ProofHashCount) {
+            Some(count) => {
+                extend_registry_key(&env, &DataKey::ProofHashCount);
+                count
+            }
+            None => 0,
+        }
     }
 
     /// Return up to `limit` registered proof hashes starting at `offset`,
     /// in registration order. `limit` is capped at `MAX_PROOF_HASH_PAGE`.
     pub fn get_proof_hash_registry(env: Env, offset: u32, limit: u32) -> Vec<BytesN<32>> {
-        let count: u32 = env.storage().persistent()
-            .get(&DataKey::ProofHashCount)
-            .unwrap_or(0);
+        let count: u32 = match env.storage().persistent().get::<_, u32>(&DataKey::ProofHashCount) {
+            Some(count) => {
+                extend_registry_key(&env, &DataKey::ProofHashCount);
+                count
+            }
+            None => 0,
+        };
         let end = offset.saturating_add(limit.min(MAX_PROOF_HASH_PAGE)).min(count);
 
         let mut page = Vec::new(&env);
         for index in offset..end {
-            if let Some(hash) = env.storage().persistent()
-                .get::<_, BytesN<32>>(&DataKey::ProofHashAt(index))
-            {
+            let key = DataKey::ProofHashAt(index);
+            if let Some(hash) = env.storage().persistent().get::<_, BytesN<32>>(&key) {
+                extend_registry_key(&env, &key);
                 page.push_back(hash);
             }
         }
@@ -6399,5 +6422,58 @@ mod tests_issue_2177 {
         client.set_circuit_parameters(&admin, &1_000u32, &Bytes::from_slice(&env, b"bls12-381"), &128u32);
         let id = client.register_constraint_system(&admin, &BytesN::from_array(&env, &[9u8; 32]));
         assert!(id > 0);
+/// Issue #2170: persistent proof-hash registry keys must survive a ledger advance
+/// past the default persistent TTL. Each test covers one persistent key family.
+#[cfg(test)]
+mod tests_issue_2170 {
+    use super::*;
+    use soroban_sdk::testutils::{Address as _, Ledger as _};
+    use soroban_sdk::{Address, BytesN, Env};
+
+    fn setup(env: &Env) -> (ZkVerifierContractClient<'_>, Address) {
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, ZkVerifierContract);
+        let admin = Address::generate(env);
+        let client = ZkVerifierContractClient::new(env, &contract_id);
+        client.initialize(&admin);
+        (client, admin)
+    }
+
+    /// Advance the ledger past the default persistent TTL of the test env.
+    fn advance_past_default_ttl(env: &Env) {
+        let default_ttl = env.ledger().get().min_persistent_entry_ttl;
+        env.ledger()
+            .with_mut(|li| li.sequence_number += default_ttl + 1);
+    }
+
+    /// Key family `ProofHashCount`.
+    #[test]
+    fn registry_count_survives_ledger_advance() {
+        let env = Env::default();
+        let (client, admin) = setup(&env);
+        client.register_proof_hash(&admin, &BytesN::from_array(&env, &[0x41u8; 32]));
+        client.register_proof_hash(&admin, &BytesN::from_array(&env, &[0x42u8; 32]));
+
+        advance_past_default_ttl(&env);
+
+        assert_eq!(client.get_proof_hash_count(), 2);
+    }
+
+    /// Key family `ProofHashAt(index)`.
+    #[test]
+    fn registry_entries_survive_ledger_advance() {
+        let env = Env::default();
+        let (client, admin) = setup(&env);
+        let first = BytesN::from_array(&env, &[0x43u8; 32]);
+        let second = BytesN::from_array(&env, &[0x44u8; 32]);
+        client.register_proof_hash(&admin, &first);
+        client.register_proof_hash(&admin, &second);
+
+        advance_past_default_ttl(&env);
+
+        let page = client.get_proof_hash_registry(&0u32, &10u32);
+        assert_eq!(page.len(), 2);
+        assert_eq!(page.get(0).unwrap(), first);
+        assert_eq!(page.get(1).unwrap(), second);
     }
 }

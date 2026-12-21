@@ -75,6 +75,17 @@ const mockCredentials: Credential[] = [
   },
 ]
 
+const KNOWN_CREDENTIAL_IDS: ReadonlySet<string> = new Set(
+  mockCredentials.map((credential) => credential.id),
+)
+
+/**
+ * Only IDs of credentials in the list may be selected. Anything else is ignored.
+ */
+function isKnownCredentialId(id: string): boolean {
+  return KNOWN_CREDENTIAL_IDS.has(id)
+}
+
 /**
  * Mock data for attestors
  */
@@ -128,9 +139,9 @@ function App() {
                 <CredentialCard
                   credential={credential}
                   onNavigate={(id: string) => {
+                    if (!isKnownCredentialId(id)) return
                     setSelectedId(id)
                     setShowAttestation(true)
-                    console.log('Navigating to credential:', id)
                   }}
                 />
               </div>
@@ -154,7 +165,6 @@ function App() {
               threshold={{ signed: 2, required: 3 }}
               connectedWalletAddress="0x742d35Cc6634C0532925a3b844Bc9e7595f42D74"
               onAttest={async (credentialId: string) => {
-                console.log('Attesting credential:', credentialId)
                 // Simulate blockchain interaction
                 await new Promise((resolve) => setTimeout(resolve, 2000))
               }}

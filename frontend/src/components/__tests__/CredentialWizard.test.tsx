@@ -333,12 +333,65 @@ describe('CredentialWizard — Navigation and state', () => {
     expect(screen.getByText(/Select credential type/i)).toBeInTheDocument();
   });
 
-  it('persists draft to sessionStorage on change', async () => {
+  it('persists only the step index and non-identifying fields to sessionStorage', async () => {
     renderWizard();
     await advanceToStep2();
     fireEvent.change(screen.getByLabelText(/Subject Stellar address/i), { target: { value: VALID_SUBJECT } });
     const draft = JSON.parse(sessionStorage.getItem('credential-wizard-draft') ?? '{}');
-    expect(draft.subject).toBe(VALID_SUBJECT);
+    expect(draft).toEqual({ step: 1, credentialType: 1, threshold: 1 });
+  });
+
+  it('never writes a subject or attestor address to storage', async () => {
+    renderWizard();
+    await advanceToStep3();
+    fireEvent.change(screen.getByLabelText(/Stellar address/i), { target: { value: VALID_ATTESTOR } });
+    fireEvent.click(screen.getByRole('button', { name: /Add attestor to slice/i }));
+    await waitFor(() => expect(screen.getByText(/GBVZZ2NK/)).toBeInTheDocument());
+
+    const everything = [
+      sessionStorage.getItem('credential-wizard-draft') ?? '',
+      ...Array.from({ length: sessionStorage.length }, (_, i) => sessionStorage.key(i) ?? '')
+        .map((k) => sessionStorage.getItem(k) ?? ''),
+    ].join('\n');
+    expect(everything).not.toContain(VALID_SUBJECT);
+    expect(everything).not.toContain(VALID_ATTESTOR);
+  });
+
+  it('restores the step and credential type from a draft after remount', () => {
+    sessionStorage.setItem(
+      'credential-wizard-draft',
+      JSON.stringify({ step: 1, credentialType: 2, threshold: 1 }),
+    );
+    renderWizard();
+    expect(screen.getByLabelText(/Subject Stellar address/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /← Back/i }));
+    expect(screen.getByText('License').closest('label')).toHaveClass('wizard-type-card--selected');
+  });
+
+  it('ignores a malformed draft instead of crashing', () => {
+    sessionStorage.setItem('credential-wizard-draft', '{not json');
+    renderWizard();
+    expect(screen.getByText(/Select credential type/i)).toBeInTheDocument();
+  });
+
+  it('clears the draft and resets the form when the connected wallet changes', async () => {
+    const { rerender } = renderWizard();
+    await advanceToStep2();
+    fireEvent.change(screen.getByLabelText(/Subject Stellar address/i), { target: { value: VALID_SUBJECT } });
+    expect(sessionStorage.getItem('credential-wizard-draft')).not.toBeNull();
+
+    const OTHER_ISSUER = 'GBVZZ2NKZZ2NKZZ2NKZZ2NKZZ2NKZZ2NKZZ2NKZZ2NKZZ2NKZZ2NKZAB';
+    rerender(
+      <MemoryRouter>
+        <ToastProvider>
+          <CredentialWizard issuerAddress={OTHER_ISSUER} />
+        </ToastProvider>
+      </MemoryRouter>
+    );
+
+    await waitFor(() => expect(screen.getByText(/Select credential type/i)).toBeInTheDocument());
+    expect(screen.queryByDisplayValue(VALID_SUBJECT)).not.toBeInTheDocument();
+    expect(sessionStorage.getItem('credential-wizard-draft')).not.toContain(VALID_SUBJECT);
   });
 });
 
