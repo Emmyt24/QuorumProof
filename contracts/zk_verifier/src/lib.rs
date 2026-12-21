@@ -6,8 +6,24 @@ extern crate std;
 /// Topic for admin-transfer events emitted by [`ZkVerifierContract::update_admin`].
 const TOPIC_ADMIN_TRANSFERRED: &str = "AdminTransferred";
 
-use soroban_sdk::{contract, contractimpl, contracttype, Address, Bytes, BytesN, Env, String, Vec};
+use soroban_sdk::{
+    contract, contracterror, contractimpl, contracttype, panic_with_error, Address, Bytes, BytesN,
+    Env, String, Vec,
+};
 use soroban_sdk::xdr::ToXdr;
+
+/// Typed contract errors surfaced to clients as `Error(Contract, #N)`.
+/// Codes are stable; never renumber a published variant.
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum ContractError {
+    /// Issue #2172: The operation is intentionally unavailable on-chain and must
+    /// be performed off-chain (encryption / compression of metadata).
+    NotImplemented = 1,
+    /// Issue #2173: The monotonic proof-request nonce counter reached `u64::MAX`.
+    NonceSpaceExhausted = 2,
+}
 
 mod plonk;
 mod groth16;
@@ -769,9 +785,10 @@ impl ZkVerifierContract {
             .instance()
             .get(&DataKey::ProofRequestNonceCounter)
             .unwrap_or(0u64);
-        let nonce = last
-            .checked_add(1)
-            .unwrap_or_else(|| panic!("proof request nonce space exhausted"));
+        let nonce = match last.checked_add(1) {
+            Some(n) => n,
+            None => panic_with_error!(env, ContractError::NonceSpaceExhausted),
+        };
         env.storage()
             .instance()
             .set(&DataKey::ProofRequestNonceCounter, &nonce);
@@ -1462,8 +1479,9 @@ impl ZkVerifierContract {
         _admin: Address,
         _credential_id: u64,
         _claim_type: ClaimType,
-    ) {
-        panic!("encrypt_metadata is not implemented: encryption must be performed off-chain before storing metadata. See issue #1416.");
+    ) -> Result<(), ContractError> {
+        // Issue #2172: typed error instead of aborting the invocation.
+        Err(ContractError::NotImplemented)
     }
 
     /// Decrypt metadata stub — not implemented (Issue #1416).
@@ -1477,8 +1495,9 @@ impl ZkVerifierContract {
         _admin: Address,
         _credential_id: u64,
         _claim_type: ClaimType,
-    ) -> ProofMetadata {
-        panic!("decrypt_metadata is not implemented: decryption must be performed off-chain. See issue #1416.");
+    ) -> Result<ProofMetadata, ContractError> {
+        // Issue #2172: typed error instead of aborting the invocation.
+        Err(ContractError::NotImplemented)
     }
 
     // ===== Issue #382: Metadata Compression =====
@@ -1502,8 +1521,9 @@ impl ZkVerifierContract {
         _admin: Address,
         _credential_id: u64,
         _claim_type: ClaimType,
-    ) {
-        panic!("compress_metadata is not implemented: compression must be performed off-chain before storing metadata. See issue #1417.");
+    ) -> Result<(), ContractError> {
+        // Issue #2172: typed error instead of aborting the invocation.
+        Err(ContractError::NotImplemented)
     }
 
     /// Decompress metadata stub — not implemented (Issue #1417).
@@ -1516,8 +1536,9 @@ impl ZkVerifierContract {
         _admin: Address,
         _credential_id: u64,
         _claim_type: ClaimType,
-    ) -> ProofMetadata {
-        panic!("decompress_metadata is not implemented: decompression must be performed off-chain. See issue #1417.");
+    ) -> Result<ProofMetadata, ContractError> {
+        // Issue #2172: typed error instead of aborting the invocation.
+        Err(ContractError::NotImplemented)
     }
 
     // ===== Issue #383: Proof Revocation =====
@@ -6287,6 +6308,76 @@ mod tests_governance_1511 {
         let admin = Address::generate(&env);
         let new_admin = Address::generate(&env);
         client.update_admin(&admin, &new_admin);
+    }
+}
+
+#[cfg(test)]
+mod tests_typed_errors_2172_2173 {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
+
+    fn setup() -> (Env, ZkVerifierContractClient<'static>, Address) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, ZkVerifierContract);
+        let client = ZkVerifierContractClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+        (env, client, admin)
+    }
+
+    // Issue #2172: each metadata stub returns a typed error instead of aborting.
+    #[test]
+    fn test_encrypt_metadata_returns_not_implemented() {
+        let (_env, client, admin) = setup();
+        assert!(matches!(
+            client.try_encrypt_metadata(&admin, &1u64, &ClaimType::HasDegree),
+            Err(Ok(ContractError::NotImplemented))
+        ));
+    }
+
+    #[test]
+    fn test_decrypt_metadata_returns_not_implemented() {
+        let (_env, client, admin) = setup();
+        assert!(matches!(
+            client.try_decrypt_metadata(&admin, &1u64, &ClaimType::HasDegree),
+            Err(Ok(ContractError::NotImplemented))
+        ));
+    }
+
+    #[test]
+    fn test_compress_metadata_returns_not_implemented() {
+        let (_env, client, admin) = setup();
+        assert!(matches!(
+            client.try_compress_metadata(&admin, &1u64, &ClaimType::HasDegree),
+            Err(Ok(ContractError::NotImplemented))
+        ));
+    }
+
+    #[test]
+    fn test_decompress_metadata_returns_not_implemented() {
+        let (_env, client, admin) = setup();
+        assert!(matches!(
+            client.try_decompress_metadata(&admin, &1u64, &ClaimType::HasDegree),
+            Err(Ok(ContractError::NotImplemented))
+        ));
+    }
+
+    // Issue #2173: nonce exhaustion returns a typed error code instead of a raw panic.
+    #[test]
+    fn test_nonce_exhaustion_returns_typed_error() {
+        let (env, client, _admin) = setup();
+        let contract_id = client.address.clone();
+        env.as_contract(&contract_id, || {
+            env.storage()
+                .instance()
+                .set(&DataKey::ProofRequestNonceCounter, &u64::MAX);
+        });
+        let expected = soroban_sdk::Error::from_contract_error(
+            ContractError::NonceSpaceExhausted as u32,
+        );
+        let res = client.try_generate_proof_request(&1u64, &ClaimType::HasDegree);
+        assert!(matches!(res, Err(Ok(e)) if e == expected));
     }
 }
 

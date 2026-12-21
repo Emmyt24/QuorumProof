@@ -400,6 +400,43 @@ client.transfer(&owner, &recipient, &token_id); // Error(Contract, #1)
 
 ---
 
+### #30 — `ContractPaused` *(SBT Registry, Issue #2174)*
+**Trigger:** A state-mutating call (`mint`, `burn_sbt`, `transfer_ownership_dual`, `transfer_sbt_via_attestor`) was made while the admin has paused the contract.
+
+**Recovery:** Wait for the admin to unpause the contract, then retry. Read-only calls are unaffected.
+
+---
+
+### #31 — `MetadataUriTooLong` *(SBT Registry, Issue #2174)*
+**Trigger:** A `metadata_uri` passed to `mint` or `set_sbt_metadata_uri` is longer than 256 bytes.
+
+**Recovery:** Shorten the URI or move the bulk of the metadata off-chain and reference it by a shorter URI.
+
+---
+
+### #32 — `MetadataUriInvalidScheme` *(SBT Registry, Issue #2174)*
+**Trigger:** A `metadata_uri` passed to `mint` or `set_sbt_metadata_uri` does not start with `https://` or `ipfs://` (case-insensitive).
+
+**Recovery:** Use an `https://` or `ipfs://` URI.
+
+---
+
+## ZK Verifier Contract
+
+### #1 — `NotImplemented` *(Issue #2172)*
+**Trigger:** A call to `encrypt_metadata`, `decrypt_metadata`, `compress_metadata` or `decompress_metadata`. These operations are intentionally unavailable on-chain; ledger state is publicly visible, so encryption and compression must be performed off-chain before metadata is stored (see #1416 and #1417).
+
+**Recovery:** Perform the transformation off-chain and store the result with `store_proof_metadata`.
+
+---
+
+### #2 — `NonceSpaceExhausted` *(Issue #2173)*
+**Trigger:** The monotonic proof-request nonce counter has reached `u64::MAX`, so no further proof requests can be issued (`generate_proof_request`, `generate_anonymous_proof_request`).
+
+**Recovery:** This is not expected in practice. Contact the contract admin; it requires a contract upgrade or redeployment to continue issuing requests.
+
+---
+
 ## See Also
 
 - [Architecture Overview](architecture.md)
