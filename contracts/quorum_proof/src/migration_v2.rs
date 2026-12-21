@@ -95,6 +95,24 @@ pub enum DataKeyMigrationV2 {
     CredentialVersionTag(u64),
 }
 
+/// Issue #2167: TTL policy for migration records.
+///
+/// Every persistent record the migration writes goes through `persist_record`, which
+/// extends the entry's TTL to the contract's standard persistent window
+/// (`STANDARD_TTL` threshold, `EXTENDED_TTL` target) right after the write. Without this,
+/// migration records (schema version, checkpoints, validation errors and V2 version tags)
+/// expire on the ledger and the migrated data becomes unreadable.
+fn persist_record<K, V>(env: &Env, key: &K, value: &V)
+where
+    K: soroban_sdk::IntoVal<Env, soroban_sdk::Val>,
+    V: soroban_sdk::IntoVal<Env, soroban_sdk::Val>,
+{
+    env.storage().persistent().set(key, value);
+    env.storage()
+        .persistent()
+        .extend_ttl(key, STANDARD_TTL, EXTENDED_TTL);
+}
+
 /// Get current schema version
 pub fn get_schema_version(env: &Env) -> SchemaVersion {
     let key = DataKeyMigrationV2::SchemaVersion;
@@ -110,10 +128,7 @@ pub fn get_schema_version(env: &Env) -> SchemaVersion {
 /// Set schema version
 fn set_schema_version(env: &Env, version: SchemaVersion) {
     let key = DataKeyMigrationV2::SchemaVersion;
-    env.storage()
-        .persistent()
-        .set(&key, &version.as_u32());
-    extend_migration_ttl(env, &key);
+    persist_record(env, &key, &version.as_u32());
 }
 
 /// Issue #1731: Read the V2 version tag the transform wrote for a credential, if any.
@@ -192,8 +207,7 @@ pub fn start_migration_v1_to_v2(env: &Env, admin: &Address) -> u32 {
     }
 
     let key = DataKeyMigrationV2::MigrationCheckpoint;
-    env.storage().persistent().set(&key, &checkpoint);
-    extend_migration_ttl(env, &key);
+    persist_record(env, &key, &checkpoint);
 
     job.id
 }
@@ -290,8 +304,7 @@ pub fn migrate_chunk_v1_to_v2(env: &Env, admin: &Address, chunk_size: u32) -> Mi
         }
     }
 
-    env.storage().persistent().set(&key, &checkpoint);
-    extend_migration_ttl(env, &key);
+    persist_record(env, &key, &checkpoint);
 
     // Log any validation errors
     // Append rather than overwrite, so failures from earlier chunks are kept.
@@ -305,8 +318,7 @@ pub fn migrate_chunk_v1_to_v2(env: &Env, admin: &Address, chunk_size: u32) -> Mi
         for entry in errors.iter() {
             all_errors.push_back(entry);
         }
-        env.storage().persistent().set(&error_key, &all_errors);
-        extend_migration_ttl(env, &error_key);
+        persist_record(env, &error_key, &all_errors);
     }
 
     checkpoint
@@ -340,10 +352,7 @@ fn transform_credential_v1_to_v2(env: &Env, credential_id: u64) -> Result<(), St
         extend_migration_ttl(env, &key);
         return Ok(());
     }
-    env.storage()
-        .persistent()
-        .set(&key, &String::from_str(env, V2_VERSION_TAG));
-    extend_migration_ttl(env, &key);
+    persist_record(env, &key, &String::from_str(env, V2_VERSION_TAG));
     Ok(())
 }
 
@@ -395,8 +404,7 @@ pub fn pause_migration(env: &Env, admin: &Address) {
         if checkpoint.status == MigrationStatus::InProgress {
             checkpoint.status = MigrationStatus::Paused;
             checkpoint.last_updated_at = env.ledger().timestamp();
-            env.storage().persistent().set(&key, &checkpoint);
-            extend_migration_ttl(env, &key);
+            persist_record(env, &key, &checkpoint);
         }
     }
 }
@@ -415,8 +423,7 @@ pub fn resume_migration(env: &Env, admin: &Address) {
         if checkpoint.status == MigrationStatus::Paused {
             checkpoint.status = MigrationStatus::InProgress;
             checkpoint.last_updated_at = env.ledger().timestamp();
-            env.storage().persistent().set(&key, &checkpoint);
-            extend_migration_ttl(env, &key);
+            persist_record(env, &key, &checkpoint);
         }
     }
 }
@@ -440,8 +447,7 @@ pub fn rollback_migration(env: &Env, admin: &Address) {
             let mut updated = checkpoint.clone();
             updated.status = MigrationStatus::Failed;
             updated.last_updated_at = env.ledger().timestamp();
-            env.storage().persistent().set(&key, &updated);
-            extend_migration_ttl(env, &key);
+            persist_record(env, &key, &updated);
         }
     }
 }
