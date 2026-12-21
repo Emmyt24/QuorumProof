@@ -6422,6 +6422,9 @@ mod tests_issue_2177 {
         client.set_circuit_parameters(&admin, &1_000u32, &Bytes::from_slice(&env, b"bls12-381"), &128u32);
         let id = client.register_constraint_system(&admin, &BytesN::from_array(&env, &[9u8; 32]));
         assert!(id > 0);
+    }
+}
+
 /// Issue #2170: persistent proof-hash registry keys must survive a ledger advance
 /// past the default persistent TTL. Each test covers one persistent key family.
 #[cfg(test)]
