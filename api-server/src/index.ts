@@ -37,6 +37,7 @@ import { createDashboardRouter } from './routes/dashboard.js';
 import { requireAuth } from './middleware/auth.js';
 import costsRouter from './routes/costs.js';
 import { getDefaultGasCostTracker } from './services/gasCostTracker.js';
+import { getDefaultProofMemoizationService } from './services/proofMemoization.js';
 import { cacheControl } from './middleware/cacheControl.js';
 import walletLinkRouter from './routes/walletLink.js';
 // #1303: CORS middleware
@@ -309,6 +310,12 @@ app.get('/metrics/rpc', (_req, res) => {
 app.get('/metrics/costs', (_req, res) => {
   res.set('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
   res.send(getDefaultGasCostTracker().getMetricsPrometheus());
+});
+
+// #2132: proof memoization cache hit/miss/eviction counters and occupancy.
+app.get('/metrics/proof-memo', (_req, res) => {
+  res.set('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
+  res.send(getDefaultProofMemoizationService().getMetricsPrometheus());
 });
 
 app.get('/metrics/api', (_req, res) => {
