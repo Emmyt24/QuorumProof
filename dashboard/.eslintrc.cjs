@@ -14,5 +14,7 @@ module.exports = {
       'warn',
       { allowConstantExport: true },
     ],
+    // Credential IDs and addresses must not reach the browser console (#2150)
+    'no-console': ['error', { allow: ['warn', 'error'] }],
   },
 }

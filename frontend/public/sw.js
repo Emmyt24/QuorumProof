@@ -23,6 +23,13 @@ self.addEventListener('install', (event) => {
   self.skipWaiting();
 });
 
+// ── Message: activate a waiting worker when the page asks for an update ─────
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
+});
+
 // ── Activate: delete old caches ───────────────────────────────────────────────
 self.addEventListener('activate', (event) => {
   event.waitUntil(

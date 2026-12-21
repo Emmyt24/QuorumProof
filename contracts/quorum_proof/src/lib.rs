@@ -20153,6 +20153,8 @@ impl QuorumProofContract {
         response_time_ms: u64,
         is_healthy: bool,
     ) {
+        // Issue #2175: only the attestor may record its own health observation.
+        attestor.require_auth();
         Self::require_not_paused(&env);
 
         let now = env.ledger().timestamp();
@@ -20443,6 +20445,8 @@ impl QuorumProofContract {
         position: bool,
         weight: u32,
     ) {
+        // Issue #2175: only the attestor may record its own consensus position.
+        attestor.require_auth();
         Self::require_not_paused(&env);
 
         let now = env.ledger().timestamp();
@@ -21619,6 +21623,14 @@ impl QuorumProofContract {
         active_attestors: u32,
     ) {
         Self::require_not_paused(&env);
+        // Issue #2175: quality metrics are owner-managed; only the slice creator
+        // may overwrite them.
+        let slice: QuorumSlice = env
+            .storage()
+            .instance()
+            .get(&DataKey::Slice(slice_id))
+            .unwrap_or_else(|| panic_with_error!(&env, ContractError::SliceNotFound));
+        slice.creator.require_auth();
         let now = env.ledger().timestamp();
 
         let metrics = SliceQualityMetrics {
@@ -21794,6 +21806,57 @@ impl QuorumProofContract {
 
         // Validate credential exists
         let _credential: Credential = env
+            .storage()
+            .instance()
+            .get(&DataKey::Credential(credential_id))
+            .unwrap_or_else(|| panic_with_error!(&env, ContractError::CredentialNotFound));
+
+        assert!(collateral_amount > 0, "collateral amount must be positive");
+        assert!(lock_duration_secs > 0, "lock duration must be positive");
+
+        let stake_id: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey12::CredentialStakeCounter)
+            .unwrap_or(0u64)
+            .saturating_add(1);
+
+        let now = env.ledger().timestamp();
+        let lock_until = now.saturating_add(lock_duration_secs);
+
+        let stake = CredentialStake {
+            id: stake_id,
+            credential_id,
+            staker: staker.clone(),
+            collateral_amount,
+            staked_at: now,
+            lock_until,
+            is_liquidated: false,
+            liquidated_at: 0u64,
+        };
+
+        env.storage().instance().set(&DataKey12::CredentialStake(stake_id), &stake);
+        env.storage().instance().set(&DataKey12::CredentialStakeCounter, &stake_id);
+
+        // Track staking positions for the credential
+        let mut positions: Vec<u64> = env
+            .storage()
+            .instance()
+            .get(&DataKey12::CredentialStakingPositions(credential_id))
+            .unwrap_or(Vec::new(&env));
+
+        positions.push_back(stake_id);
+        env.storage().instance().set(&DataKey12::CredentialStakingPositions(credential_id), &positions);
+
+        env.storage().instance().extend_ttl(STANDARD_TTL, EXTENDED_TTL);
+
+        env.events().publish(
+            (symbol_short!("stake"), symbol_short!("created")),
+            (stake_id, collateral_amount),
+        );
+
+        stake_id
+    }
     // ===== Issue #1599: Batch Credential Amendments =====
     /// Start a batch amendment request for multiple credentials
     pub fn batch_amend_credentials(
@@ -22022,52 +22085,63 @@ impl QuorumProofContract {
             .get(&DataKey::Credential(credential_id))
             .unwrap_or_else(|| panic_with_error!(&env, ContractError::CredentialNotFound));
 
-        assert!(collateral_amount > 0, "collateral amount must be positive");
-        assert!(lock_duration_secs > 0, "lock duration must be positive");
+        assert!(
+            credential.subject == borrower,
+            "borrower must be the credential subject"
+        );
+        assert!(!credential.revoked, "cannot use revoked credential as collateral");
+        assert!(loan_amount > 0, "loan amount must be positive");
+        assert!(collateral_value > 0, "collateral value must be positive");
 
-        let stake_id: u64 = env
+        let lock_id: u64 = env
             .storage()
             .instance()
-            .get(&DataKey12::CredentialStakeCounter)
+            .get(&DataKeyCollateral::CollateralLockCount)
             .unwrap_or(0u64)
-            .saturating_add(1);
+            + 1;
+        env.storage()
+            .instance()
+            .set(&DataKeyCollateral::CollateralLockCount, &lock_id);
+        env.storage()
+            .instance()
+            .extend_ttl(STANDARD_TTL, EXTENDED_TTL);
 
-        let now = env.ledger().timestamp();
-        let lock_until = now.saturating_add(lock_duration_secs);
-
-        let stake = CredentialStake {
-            id: stake_id,
+        let collateral = CredentialCollateral {
+            lock_id,
             credential_id,
-            staker: staker.clone(),
-            collateral_amount,
-            staked_at: now,
-            lock_until,
-            is_liquidated: false,
-            liquidated_at: 0u64,
+            borrower: borrower.clone(),
+            lender: lender.clone(),
+            loan_amount,
+            collateral_value,
+            locked_at: env.ledger().timestamp(),
+            unlock_date,
+            liquidated: false,
+            liquidated_at: None,
         };
 
-        env.storage().instance().set(&DataKey12::CredentialStake(stake_id), &stake);
-        env.storage().instance().set(&DataKey12::CredentialStakeCounter, &stake_id);
-
-        // Track staking positions for the credential
-        let mut positions: Vec<u64> = env
-            .storage()
+        env.storage()
             .instance()
-            .get(&DataKey12::CredentialStakingPositions(credential_id))
-            .unwrap_or(Vec::new(&env));
+            .set(&DataKeyCollateral::CollateralLock(lock_id), &collateral);
+        env.storage()
+            .instance()
+            .extend_ttl(STANDARD_TTL, EXTENDED_TTL);
 
-        positions.push_back(stake_id);
-        env.storage().instance().set(&DataKey12::CredentialStakingPositions(credential_id), &positions);
+        let event = CollateralLockedEventData {
+            lock_id,
+            credential_id,
+            borrower: borrower.clone(),
+            lender: lender.clone(),
+            loan_amount,
+            locked_at: env.ledger().timestamp(),
+        };
+        let topic = String::from_str(&env, TOPIC_COLLATERAL_LOCKED);
+        let mut topics: Vec<String> = Vec::new(&env);
+        topics.push_back(topic);
+        env.events().publish(topics, event);
 
-        env.storage().instance().extend_ttl(STANDARD_TTL, EXTENDED_TTL);
-
-        env.events().publish(
-            (symbol_short!("stake"), symbol_short!("created")),
-            (stake_id, collateral_amount),
-        );
-
-        stake_id
+        lock_id
     }
+
 
     /// Liquidate a staked credential position
     pub fn liquidate_stake(
@@ -22141,61 +22215,6 @@ impl QuorumProofContract {
             .instance()
             .get(&DataKey12::StakeLiquidationHistory(stake_id))
             .unwrap_or(Vec::new(&env))
-        assert!(
-            credential.subject == borrower,
-            "borrower must be the credential subject"
-        );
-        assert!(!credential.revoked, "cannot use revoked credential as collateral");
-        assert!(loan_amount > 0, "loan amount must be positive");
-        assert!(collateral_value > 0, "collateral value must be positive");
-
-        let lock_id: u64 = env
-            .storage()
-            .instance()
-            .get(&DataKeyCollateral::CollateralLockCount)
-            .unwrap_or(0u64)
-            + 1;
-        env.storage()
-            .instance()
-            .set(&DataKeyCollateral::CollateralLockCount, &lock_id);
-        env.storage()
-            .instance()
-            .extend_ttl(STANDARD_TTL, EXTENDED_TTL);
-
-        let collateral = CredentialCollateral {
-            lock_id,
-            credential_id,
-            borrower: borrower.clone(),
-            lender: lender.clone(),
-            loan_amount,
-            collateral_value,
-            locked_at: env.ledger().timestamp(),
-            unlock_date,
-            liquidated: false,
-            liquidated_at: None,
-        };
-
-        env.storage()
-            .instance()
-            .set(&DataKeyCollateral::CollateralLock(lock_id), &collateral);
-        env.storage()
-            .instance()
-            .extend_ttl(STANDARD_TTL, EXTENDED_TTL);
-
-        let event = CollateralLockedEventData {
-            lock_id,
-            credential_id,
-            borrower: borrower.clone(),
-            lender: lender.clone(),
-            loan_amount,
-            locked_at: env.ledger().timestamp(),
-        };
-        let topic = String::from_str(&env, TOPIC_COLLATERAL_LOCKED);
-        let mut topics: Vec<String> = Vec::new(&env);
-        topics.push_back(topic);
-        env.events().publish(topics, event);
-
-        lock_id
     }
 
     /// Liquidate collateral (only callable by lender)
@@ -22761,6 +22780,9 @@ impl QuorumProofContract {
             .get(&DataKey1::Credential(credential_id));
 
         if let Some(cred) = credential {
+            // Issue #2175: wrapping records the subject as `wrapped_by`, so the
+            // subject must authorise the wrap.
+            cred.subject.require_auth();
             let wrapped = cross_chain_bridge::WrappedCredential {
                 id: wrapped_id,
                 original_credential_id: credential_id,
@@ -33153,6 +33175,10 @@ mod tests_issue_1730;
 #[cfg(test)]
 #[path = "tests_issue_1731.rs"]
 mod tests_issue_1731;
+
+#[cfg(test)]
+#[path = "tests_issue_2167.rs"]
+mod tests_issue_2167;
 
 mod circuit_breaker;
 mod migration;

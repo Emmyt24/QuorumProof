@@ -100,6 +100,23 @@ export function createGracefulShutdown(
     }
   };
 
+  // Responses whose in-flight slot has already been released. A normal
+  // response emits 'finish' and then 'close'; a dropped connection may emit
+  // 'close' alone. Tracking settled responses here means whichever event
+  // fires first releases the slot and every later event is a no-op.
+  // Issue #2120: replaces the ad-hoc `__countedClose` flag stored on the
+  // response object, and fixes the double decrement on normal responses.
+  const settledResponses = new WeakSet<import('express').Response>();
+
+  function settleResponse(res: import('express').Response): void {
+    if (settledResponses.has(res)) return;
+    settledResponses.add(res);
+    inFlight = Math.max(0, inFlight - 1);
+    if (draining && inFlight === 0) {
+      drainDone();
+    }
+  }
+
   function requestCountMiddleware() {
     return (
       _req: import('express').Request,
@@ -107,24 +124,10 @@ export function createGracefulShutdown(
       next: import('express').NextFunction,
     ): void => {
       inFlight++;
-      res.on('finish', () => {
-        inFlight--;
-        if (draining && inFlight === 0) {
-          drainDone();
-        }
-      });
-      res.on('close', () => {
-        // 'close' fires if the connection is destroyed before 'finish'
-        // (e.g. client disconnect mid-stream). Decrement only once.
-        if ((res as any).__countedClose) return;
-        (res as any).__countedClose = true;
-        // 'finish' already fired for normal responses; guard against
-        // double-decrement by checking whether we're still above zero.
-        inFlight = Math.max(0, inFlight - 1);
-        if (draining && inFlight === 0) {
-          drainDone();
-        }
-      });
+      res.on('finish', () => settleResponse(res));
+      // 'close' also fires after 'finish' on normal responses; settleResponse
+      // makes that second event a no-op.
+      res.on('close', () => settleResponse(res));
       next();
     };
   }

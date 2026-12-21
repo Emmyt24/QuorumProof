@@ -28,6 +28,51 @@ export interface ChangeHistory {
   last_verified_at: number;
 }
 
+export interface DateRange {
+  from: string;
+  to: string;
+}
+
+/** Raised when a credential's change history yields an unusable date range. */
+export class InvalidDateRangeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'InvalidDateRangeError';
+  }
+}
+
+function toIsoTimestamp(value: unknown, label: string): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new InvalidDateRangeError(`${label} timestamp is not a finite number`);
+  }
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    throw new InvalidDateRangeError(`${label} timestamp is out of range`);
+  }
+  return date.toISOString();
+}
+
+/**
+ * Build the audit report's date range from a change history ordered by
+ * changed_at ASC. The first and last entries bound the range.
+ *
+ * Issue #2122: validates both bounds before building the range, and rejects
+ * inverted ranges (from after to), so an invalid range never reaches the
+ * report. With no changes the range is 'N/A' on both ends.
+ */
+export function buildDateRange(
+  changes: ReadonlyArray<Pick<CredentialChange, 'changed_at'>>,
+): DateRange {
+  if (changes.length === 0) return { from: 'N/A', to: 'N/A' };
+
+  const from = toIsoTimestamp(changes[0].changed_at, 'first change');
+  const to = toIsoTimestamp(changes[changes.length - 1].changed_at, 'last change');
+  if (Date.parse(from) > Date.parse(to)) {
+    throw new InvalidDateRangeError('change history is not in chronological order');
+  }
+  return { from, to };
+}
+
 export class CredentialAuditTrail {
   /**
    * Log a change to a credential
@@ -293,18 +338,13 @@ export class CredentialAuditTrail {
     const anomalies = this.detectAnomalies(changeHistory.changes);
 
     const uniqueChangers = new Set(changeHistory.changes.map((c) => c.changed_by)).size;
-    const dateRange = changeHistory.changes.length > 0
-      ? {
-        from: new Date(changeHistory.changes[0].changed_at).toISOString(),
-        to: new Date(changeHistory.changes[changeHistory.changes.length - 1].changed_at).toISOString(),
-      }
-      : { from: 'N/A', to: 'N/A' };
+    const dateRange = buildDateRange(changeHistory.changes);
 
     return {
       credential_id: credentialId.toString(),
       total_changes: changeHistory.changes.length,
       unique_changers: uniqueChangers,
-      date_range: dateRange as any,
+      date_range: dateRange,
       integrity_status: changeHistory.integrity_verified ? 'verified' : 'tampered',
       anomalies: anomalies.map((a) => ({
         type: a.type,

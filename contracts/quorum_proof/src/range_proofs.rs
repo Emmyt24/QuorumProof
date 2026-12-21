@@ -359,6 +359,8 @@ mod tests {
             proof.commitment.len(),
             32,
             "commitment must be a 32-byte SHA-256 hash"
+        );
+    }
 
     fn proof_config() -> RangeProofConfig {
         RangeProofConfig {

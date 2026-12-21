@@ -144,6 +144,10 @@ export const components: ComponentsObject = {
     NotificationSendRequest: validationSchemas.notificationSend.body as SchemaObject,
     AnalyticsEventRequest: validationSchemas.analyticsEvent.body as SchemaObject,
     AuditVerifyRequest: validationSchemas.auditVerify.body as SchemaObject,
+    IpWhitelistAddRequest: validationSchemas.ipWhitelistAdd.body as SchemaObject,
+    IpWhitelistParam: validationSchemas.ipWhitelistParam.params as SchemaObject,
+    DashboardDisputeRequest: validationSchemas.dashboardDispute.body as SchemaObject,
+    DashboardAccessLogRequest: validationSchemas.dashboardAccessLog.body as SchemaObject,
 
     HealthStatus: {
       type: 'object',

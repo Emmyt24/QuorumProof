@@ -38,12 +38,20 @@ export interface MigrationRunnerOptions {
 function loadMigrations(migrationsDir: string): Migration[] {
   if (!fs.existsSync(migrationsDir)) return [];
 
-  const files = fs.readdirSync(migrationsDir).filter((f) => f.endsWith('.up.sql'));
+  const sqlFiles = fs.readdirSync(migrationsDir).filter((f) => f.endsWith('.sql')).sort();
   const migrations: Migration[] = [];
+  const accountedFor = new Set<string>();
 
-  for (const upFile of files) {
+  for (const upFile of sqlFiles) {
     const match = upFile.match(/^(\d+)_(.+)\.up\.sql$/);
-    if (!match) continue;
+    if (!match) {
+      if (upFile.endsWith('.up.sql')) {
+        throw new Error(
+          `Migration ${upFile} does not match the NNNN_name.up.sql naming convention`
+        );
+      }
+      continue;
+    }
     const [, seqStr, name] = match;
     const downFile = `${seqStr}_${name}.down.sql`;
     const upPath = path.join(migrationsDir, upFile);
@@ -51,8 +59,18 @@ function loadMigrations(migrationsDir: string): Migration[] {
     if (!fs.existsSync(downPath)) {
       throw new Error(`Migration ${upFile} has no matching down migration (${downFile})`);
     }
+    accountedFor.add(upFile);
+    accountedFor.add(downFile);
     const checksum = crypto.createHash('sha256').update(fs.readFileSync(upPath, 'utf8')).digest('hex');
     migrations.push({ sequence: parseInt(seqStr, 10), name, upPath, downPath, checksum });
+  }
+
+  const unaccounted = sqlFiles.filter((f) => !accountedFor.has(f));
+  if (unaccounted.length > 0) {
+    throw new Error(
+      `Unrecognized migration file(s) in ${migrationsDir}: ${unaccounted.join(', ')}. ` +
+      `Every .sql file must be a paired NNNN_name.up.sql / NNNN_name.down.sql migration.`
+    );
   }
 
   return migrations.sort((a, b) => a.sequence - b.sequence);
@@ -84,6 +102,10 @@ async function getAppliedFilenames(client: PoolClient): Promise<Map<string, stri
  * Throws if a previously-applied migration file's contents no longer match
  * its recorded checksum, since that means two environments could now be
  * running different schemas under the same "applied" filename.
+ *
+ * Throws if the migrations directory contains any `.sql` file that is not
+ * part of a recognized `NNNN_name.up.sql` / `NNNN_name.down.sql` pair, so a
+ * misnamed migration is never silently skipped.
  */
 export async function runMigrations(pool: Pool, options: MigrationRunnerOptions = {}): Promise<string[]> {
   const migrationsDir = options.migrationsDir ?? DEFAULT_MIGRATIONS_DIR;

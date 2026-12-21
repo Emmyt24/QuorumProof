@@ -19,10 +19,10 @@ import type { CredentialRecord } from '../searchIndex.js';
  */
 export class SearchIndexStore {
   private readonly log: DurableLog<CredentialRecord>;
-  private readonly holderIndex: Map<string, Set<string>> = new Map();
 
-  /** Sorted index: field value -> set of credential ids. */
+  /** Index: field value -> set of credential ids. */
   private readonly issuerIndex = new Map<string, Set<string>>();
+  /** The holder of a credential is its `subject`. */
   private readonly holderIndex = new Map<string, Set<string>>();
 
   constructor(dataDir?: string) {
@@ -89,12 +89,12 @@ export class SearchIndexStore {
 
   private index(cred: CredentialRecord): void {
     this.addToIndex(this.issuerIndex, cred.issuer, cred.id);
-    this.addToIndex(this.holderIndex, cred.holder, cred.id);
+    this.addToIndex(this.holderIndex, cred.subject, cred.id);
   }
 
   private unindex(cred: CredentialRecord): void {
     this.removeFromIndex(this.issuerIndex, cred.issuer, cred.id);
-    this.removeFromIndex(this.holderIndex, cred.holder, cred.id);
+    this.removeFromIndex(this.holderIndex, cred.subject, cred.id);
   }
 
   private addToIndex(index: Map<string, Set<string>>, key: string, id: string): void {
