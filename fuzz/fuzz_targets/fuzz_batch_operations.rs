@@ -2,8 +2,8 @@
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use soroban_sdk::{testutils::Address as _, Address, Bytes, Env};
 use quorum_proof::{QuorumProofContract, QuorumProofContractClient};
+use soroban_sdk::{testutils::Address as _, Address, Bytes, Env};
 
 /// Fuzz testing for batch credential issuance operations at scale
 ///
@@ -37,268 +37,75 @@ struct BatchOperationsFuzzInput {
 }
 
 fuzz_target!(|input: BatchOperationsFuzzInput| {
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let contract_id = env.register_contract(None, QuorumProofContract);
-    let client = QuorumProofContractClient::new(&env, &contract_id);
-    let admin = Address::generate(&env);
-
-    // Initialize contract; if it fails (e.g. already initialized) skip this input.
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        client.initialize(&admin)
-    }))
-    .is_err()
-    {
-        return;
-    }
-
-    // Test 1: Single issuer batch operations
+    let size = usize::from(input.batch_size).clamp(10, 100);
     if input.test_single_issuer {
-        let env1 = Env::default();
-        env1.mock_all_auths();
-        let cid1 = env1.register_contract(None, QuorumProofContract);
-        let cl1 = QuorumProofContractClient::new(&env1, &cid1);
-        let admin1 = Address::generate(&env1);
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cl1.initialize(&admin1))).is_err() {
-            return;
-        }
-        test_single_issuer_batch(&env1, &cl1, &input);
+        exercise_batches(&input, 1, size, false);
     }
-
-    // Test 2: Multiple issuers concurrent batches
     if input.test_multiple_issuers {
-        let env2 = Env::default();
-        env2.mock_all_auths();
-        let cid2 = env2.register_contract(None, QuorumProofContract);
-        let cl2 = QuorumProofContractClient::new(&env2, &cid2);
-        let admin2 = Address::generate(&env2);
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cl2.initialize(&admin2))).is_err() {
-            return;
-        }
-        test_multiple_issuers_batch(&env2, &cl2, &input);
+        let issuers = usize::from(input.batch_iterations).clamp(2, 5);
+        exercise_batches(&input, issuers, (size / issuers).max(5), false);
     }
-
-    // Test 3: Large batch with integrity verification
     if input.test_verification {
-        let env3 = Env::default();
-        env3.mock_all_auths();
-        let cid3 = env3.register_contract(None, QuorumProofContract);
-        let cl3 = QuorumProofContractClient::new(&env3, &cid3);
-        let admin3 = Address::generate(&env3);
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cl3.initialize(&admin3))).is_err() {
-            return;
-        }
-        test_large_batch_with_verification(&env3, &cl3, &input);
+        exercise_batches(&input, 1, size, true);
     }
 
-    // Test 4: Stress test with maximum batch size (uses its own fresh env internally)
-    test_maximum_batch_size(&input);
+    // Isolate each probe so earlier batches cannot consume its issuer quota.
+    for size in [10, 25, 50, 100] {
+        exercise_batches(&input, 1, size, false);
+    }
 });
 
-/// Test single issuer issuing a large batch of credentials.
-///
-/// We deliberately avoid hard `assert!` calls on overall success rates because
-/// the contract's quota/rate-limit logic can legitimately reject the majority
-/// of requests under adversarial input, which should not register as a crash.
-fn test_single_issuer_batch(
-    env: &Env,
-    client: &QuorumProofContractClient,
+fn exercise_batches(
     input: &BatchOperationsFuzzInput,
+    issuer_count: usize,
+    batch_size: usize,
+    verify: bool,
 ) {
-    let issuer = Address::generate(env);
-    let batch_size = (input.batch_size as usize).clamp(10, 100);
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, QuorumProofContract);
+    let client = QuorumProofContractClient::new(&env, &contract_id);
+    client.initialize(&Address::generate(&env));
 
-    let mut issued_count: usize = 0;
-    let mut failed_count: usize = 0;
-
-    for i in 0..batch_size {
-        let subject = Address::generate(env);
-        let credential_type = input.type_seed.wrapping_add(i as u32).max(1);
-        let metadata = generate_metadata_for_batch(input.metadata_complexity, i as u32);
-        let meta_bytes = Bytes::from_slice(env, &metadata);
-
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            client.issue_credential(&issuer, &subject, &credential_type, &meta_bytes, &None, &0u64)
-        })) {
-            Ok(_) => issued_count += 1,
-            Err(_) => failed_count += 1,
-        }
-
-        // Stop early if failures are dominating — the contract may be rejecting
-        // all further calls for a valid protocol reason.
-        if failed_count > batch_size / 2 {
-            break;
-        }
-    }
-
-    // The fuzz target's goal is to confirm the contract never panics (i.e.
-    // no unhandled abort/SIGABRT escapes catch_unwind), not to mandate a
-    // specific throughput.  Many fuzzer-generated inputs legitimately produce
-    // high rejection rates: the duplicate-credential guard fires when
-    // `type_seed` causes all iterations to map to the same (issuer, subject,
-    // type) triple, and rate-limiting fires on dense bursts.  An unconditional
-    // success-rate assert would turn those valid scenarios into fuzz crashes
-    // rather than finding real bugs.  Record the counts for visibility only.
-    let _ = (issued_count, failed_count);
-}
-
-/// Test multiple issuers issuing batches.
-fn test_multiple_issuers_batch(
-    env: &Env,
-    client: &QuorumProofContractClient,
-    input: &BatchOperationsFuzzInput,
-) {
-    let num_issuers = ((input.batch_iterations as usize) % 5).max(2);
-    let batch_size = ((input.batch_size as usize) / num_issuers).clamp(5, 50);
-
-    let mut total_issued = 0usize;
-
-    for issuer_idx in 0..num_issuers {
-        let issuer = Address::generate(env);
-
-        for cred_idx in 0..batch_size {
-            let subject = Address::generate(env);
-            let credential_type = input
-                .type_seed
-                .wrapping_add((issuer_idx as u32).wrapping_mul(10_000).wrapping_add(cred_idx as u32))
-                .max(1);
-            let metadata =
-                generate_metadata_for_batch(input.metadata_complexity, (issuer_idx as u32).wrapping_mul(1_000).wrapping_add(cred_idx as u32));
-            let meta_bytes = Bytes::from_slice(env, &metadata);
-
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                client.issue_credential(&issuer, &subject, &credential_type, &meta_bytes, &None, &0u64)
-            }))
-            .is_ok()
-            {
-                total_issued += 1;
+    let mut ids = std::collections::BTreeSet::new();
+    let mut samples = Vec::new();
+    let mut subjects = Vec::<Address>::new();
+    for issuer_index in 0..issuer_count {
+        let issuer = Address::generate(&env);
+        for i in 0..batch_size {
+            // Each issuance is a separate transaction with its own Soroban budget.
+            env.budget().reset_default();
+            let subject = if issuer_index > 0 && input.subject_pattern % 2 == 1 {
+                subjects[i].clone()
+            } else {
+                Address::generate(&env)
+            };
+            if issuer_index == 0 {
+                subjects.push(subject.clone());
+            }
+            let seed = (issuer_index * batch_size + i) as u32;
+            let credential_type = input.type_seed.wrapping_add(seed).max(1);
+            let metadata = generate_metadata_for_batch(input.metadata_complexity, seed);
+            let meta = Bytes::from_slice(&env, &metadata);
+            let id = client.issue_credential(&issuer, &subject, &credential_type, &meta, &None, &0);
+            assert!(ids.insert(id), "duplicate batch credential ID {id}");
+            if verify && i % (batch_size / 10).max(1) == 0 {
+                samples.push((id, issuer.clone(), subject, credential_type, meta));
             }
         }
     }
 
-    // No success-rate assertion: some fuzz inputs may produce zero successful
-    // credentials (e.g. all calls rejected by rate-limiting or duplicate
-    // guards) — that is a valid contract state, not a bug.
-    let _ = all_credentials;
-}
-
-/// Test large batch with integrity verification on a sample of issued credentials.
-fn test_large_batch_with_verification(
-    env: &Env,
-    client: &QuorumProofContractClient,
-    input: &BatchOperationsFuzzInput,
-) {
-    let issuer = Address::generate(env);
-    // Keep small to stay within ledger instruction limits during fuzzing.
-    let batch_size = (input.batch_size as usize).clamp(10, 100);
-
-    let mut credential_ids: std::vec::Vec<u64> = std::vec::Vec::new();
-    let mut subjects: std::vec::Vec<Address> = std::vec::Vec::new();
-
-    for i in 0..batch_size {
-        let subject = Address::generate(env);
-        let credential_type = (2_000u32).wrapping_add(i as u32).max(1);
-        let metadata = generate_metadata_for_batch(input.metadata_complexity, i as u32);
-        let meta_bytes = Bytes::from_slice(env, &metadata);
-
-        if let Ok(cred_id) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            client.issue_credential(
-                &issuer,
-                &subject,
-                &credential_type,
-                &meta_bytes,
-                &None,
-                &0u64,
-            )
-        })) {
-            credential_ids.push(cred_id);
-            subjects.push(subject);
-        }
+    env.budget().reset_default();
+    assert_eq!(client.get_credential_count(), ids.len() as u64);
+    for (id, issuer, subject, credential_type, meta) in samples {
+        env.budget().reset_default();
+        let credential = client.get_credential(&id);
+        assert_eq!(credential.issuer, issuer);
+        assert_eq!(credential.subject, subject);
+        assert_eq!(credential.credential_type, credential_type);
+        assert_eq!(credential.metadata_hash, meta);
+        assert!(!credential.revoked);
     }
-
-    if credential_ids.is_empty() {
-        return;
-    }
-
-    // Sample-verify a subset of issued credentials.
-    let step = (credential_ids.len() / 10).max(1);
-    for (pos, &cred_id) in credential_ids.iter().enumerate().step_by(step) {
-        if let Ok(credential) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            client.get_credential(&cred_id)
-        })) {
-            // These are genuine invariant breaks — panic so they land in the corpus.
-            if credential.issuer != issuer {
-                panic!("Issuer mismatch for credential {} at position {}", cred_id, pos);
-            }
-            if credential.subject != subjects[pos] {
-                panic!("Subject mismatch for credential {} at position {}", cred_id, pos);
-            }
-            if credential.revoked {
-                panic!("Credential {} should not be revoked immediately after issuance", cred_id);
-            }
-            if credential.credential_type == 0 {
-                panic!("Invalid zero credential_type for credential {}", cred_id);
-            }
-        }
-        // If get_credential panicked (e.g. the contract rejected the id), skip — not a bug.
-    }
-}
-
-/// Probe progressively larger batch sizes without hard rate-based assertions.
-fn test_maximum_batch_size(
-    env: &Env,
-    client: &QuorumProofContractClient,
-    input: &BatchOperationsFuzzInput,
-) {
-    let issuer = Address::generate(env);
-
-    // Smaller sizes to keep fuzz runs tractable.
-    let test_sizes: [usize; 4] = [10, 25, 50, 100];
-
-    for &size in &test_sizes {
-        let mut successful = 0u64;
-        let mut failed = 0u64;
-
-        for i in 0..size {
-            let subject = Address::generate(env);
-            let credential_type = input.type_seed.wrapping_add(i as u32).max(1);
-            let metadata = generate_metadata_for_batch(input.metadata_complexity, i as u32);
-            let meta_bytes = Bytes::from_slice(env, &metadata);
-
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                client.issue_credential(
-                    &issuer,
-                    &subject,
-                    &credential_type,
-                    &meta_bytes,
-                    &None,
-                    &0u64,
-                )
-            })) {
-                Ok(_) => {
-                    successful += 1;
-                    any_success = true;
-                }
-                Err(_) => {
-                    failed += 1;
-                    // Stop probing this size if contract is consistently refusing.
-                    if failed > (size as u64 / 2) {
-                        break;
-                    }
-                }
-            }
-        }
-
-        // Fuzz goal: confirm no unhandled panic escapes from any batch size.
-        // Success-rate thresholds are not asserted here — many fuzzer inputs
-        // legitimately produce rejections (duplicates, rate-limits, etc.) at
-        // any batch size; asserting a floor would misclassify those as crashes.
-        let _ = (successful, failed);
-    }
-
-    // At least one credential must have been successfully issued across all sizes.
-    assert!(any_success, "No credential issued across any batch size in maximum-batch test");
 }
 
 /// Generate metadata bytes with varying size and pattern.
