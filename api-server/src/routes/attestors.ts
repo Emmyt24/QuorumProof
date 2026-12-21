@@ -21,6 +21,8 @@
 
 import { Router, Request, Response } from 'express';
 import { respondNegotiated } from '../middleware/contentNegotiation.js';
+import { requireAuth } from '../middleware/auth.js';
+import { getDefaultUserWalletStore } from '../services/userWalletStore.js';
 
 export interface Attestor {
   id: string;
@@ -400,13 +402,29 @@ export function createAttestorsRouter(): Router {
    *   { "ok": boolean, "response_ms": number }
    *
    * Responds with 204 No Content on success, 400 on bad input, 404 on unknown id.
+   *
+   * Issue #2117 — the ping is authenticated. The caller must hold a valid
+   * access token and have linked the attestor's Stellar address to their
+   * account, so one attestor cannot post status for another.
+   *   401 — missing or invalid token (requireAuth)
+   *   403 — no linked wallet, or the linked wallet is not this attestor's address
    */
-  router.post('/:id/status/ping', (req: Request, res: Response) => {
+  router.post('/:id/status/ping', requireAuth, (req: Request, res: Response) => {
     const { id } = req.params;
     const attestor = ATTESTOR_REGISTRY.find((a) => a.id === id);
 
     if (!attestor) {
       res.status(404).json({ error: `Attestor '${id}' not found` });
+      return;
+    }
+
+    const wallet = getDefaultUserWalletStore().getWallet(req.auth!.sub);
+    if (!wallet) {
+      res.status(403).json({ error: 'Link the attestor Stellar address to your account before posting status' });
+      return;
+    }
+    if (wallet.stellarAddress !== attestor.stellar_address) {
+      res.status(403).json({ error: `Authenticated account is not authorised to post status for attestor '${id}'` });
       return;
     }
 

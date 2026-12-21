@@ -34,25 +34,63 @@ export interface RevocationEntry {
 
 const registry = new Map<number, RevocationEntry>();
 
+/** Maximum length (in characters) of a revocation reason. */
+export const MAX_REVOCATION_REASON_LENGTH = 500;
+
+/** Credential IDs are u64 on-chain values; anything above this is rejected. */
+const MAX_CREDENTIAL_ID = Number.MAX_SAFE_INTEGER;
+
+/**
+ * Parses a credential ID from a path segment or body value.
+ * Accepts a positive integer as a number or a canonical decimal string
+ * (no sign, no leading zeros, no trailing garbage). Returns null otherwise.
+ */
+export function parseCredentialId(value: unknown): number | null {
+  let parsed: number;
+  if (typeof value === 'number') {
+    parsed = value;
+  } else if (typeof value === 'string' && /^[1-9]\d*$/.test(value)) {
+    parsed = Number(value);
+  } else {
+    return null;
+  }
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_CREDENTIAL_ID) return null;
+  return parsed;
+}
+
+/**
+ * Validates an optional reason. Absent (undefined/null) is allowed; when
+ * present it must be a string with non-whitespace content no longer than
+ * MAX_REVOCATION_REASON_LENGTH. Returns an error message, or null if valid.
+ */
+export function reasonError(reason: unknown): string | null {
+  if (reason === undefined || reason === null) return null;
+  if (typeof reason !== 'string') return 'reason must be a string';
+  if (reason.trim().length === 0) return 'reason must not be empty';
+  if (reason.length > MAX_REVOCATION_REASON_LENGTH) {
+    return `reason must be at most ${MAX_REVOCATION_REASON_LENGTH} characters`;
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------------------
 // POST /api/v2/revocation-registry
 // Body: { entries: Array<{ credential_id, revoked_by, reason?, locked_until? }> }
 // ---------------------------------------------------------------------------
 router.post('/', (req: Request, res: Response) => {
-  const { entries } = req.body as { entries?: unknown };
+  const { entries } = (req.body ?? {}) as { entries?: unknown };
 
   if (!Array.isArray(entries) || entries.length === 0) {
     res.status(400).json(problemJson(400, 'missing-parameter', 'entries must be a non-empty array'));
     return;
   }
 
-  const added: RevocationEntry[] = [];
-  const skipped: number[] = [];
-
+  // Validate every entry before mutating the registry, so a bad entry
+  // mid-batch cannot leave earlier entries half-applied.
   for (const entry of entries) {
-    const { credential_id, revoked_by, reason, locked_until } = entry as Record<string, unknown>;
+    const { credential_id, revoked_by, reason } = (entry ?? {}) as Record<string, unknown>;
 
-    if (typeof credential_id !== 'number' || !Number.isInteger(credential_id) || credential_id < 1) {
+    if (parseCredentialId(credential_id) === null) {
       res.status(400).json(problemJson(400, 'invalid-parameter', 'Each entry must have a valid credential_id (positive integer)'));
       return;
     }
@@ -60,22 +98,35 @@ router.post('/', (req: Request, res: Response) => {
       res.status(400).json(problemJson(400, 'missing-parameter', 'Each entry must have a revoked_by field'));
       return;
     }
+    const reasonProblem = reasonError(reason);
+    if (reasonProblem) {
+      res.status(400).json(problemJson(400, 'invalid-parameter', reasonProblem));
+      return;
+    }
+  }
+
+  const added: RevocationEntry[] = [];
+  const skipped: number[] = [];
+
+  for (const entry of entries) {
+    const { credential_id, revoked_by, reason, locked_until } = entry as Record<string, unknown>;
+    const id = parseCredentialId(credential_id) as number;
 
     // Skip duplicates silently
-    if (registry.has(credential_id)) {
-      skipped.push(credential_id);
+    if (registry.has(id)) {
+      skipped.push(id);
       continue;
     }
 
     const record: RevocationEntry = {
-      credential_id,
+      credential_id: id,
       revoked_by: (revoked_by as string).trim(),
-      reason: typeof reason === 'string' ? reason : null,
+      reason: typeof reason === 'string' ? reason.trim() : null,
       revoked_at: new Date().toISOString(),
       locked_until: typeof locked_until === 'string' ? locked_until : null,
     };
 
-    registry.set(credential_id, record);
+    registry.set(id, record);
     added.push(record);
   }
 
@@ -138,9 +189,17 @@ router.get('/:credentialId', (req: Request, res: Response) => {
 // DELETE /api/v2/revocation-registry/:credentialId — un-revoke
 // ---------------------------------------------------------------------------
 router.delete('/:credentialId', (req: Request, res: Response) => {
-  const id = parseInt(req.params.credentialId, 10);
-  if (!Number.isInteger(id) || id < 1) {
+  const id = parseCredentialId(req.params.credentialId);
+  if (id === null) {
     res.status(400).json(problemJson(400, 'invalid-parameter', 'credentialId must be a positive integer'));
+    return;
+  }
+
+  // Optional reason for the un-revocation; same rules as on POST when present.
+  const { reason } = (req.body ?? {}) as { reason?: unknown };
+  const reasonProblem = reasonError(reason);
+  if (reasonProblem) {
+    res.status(400).json(problemJson(400, 'invalid-parameter', reasonProblem));
     return;
   }
 
