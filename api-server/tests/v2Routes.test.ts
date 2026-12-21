@@ -5,7 +5,7 @@
  *   - v2ResponseSerializer: envelope removal, cursor rename, field renames
  *   - /api/v2/proof-requests CRUD
  *   - /api/v2/revocation-registry CRUD
- *   - /api/v2/bbs-credentials CRUD + presentation
+ *   - /api/v2/bbs-credentials: covered in tests/bbsCredentials.test.ts
  *   - RFC 9457 error shapes on v2 routes
  */
 
@@ -276,103 +276,5 @@ describe('/api/v2/revocation-registry', () => {
     const res = await request(rrApp).delete('/api/v2/revocation-registry/7');
     expect(res.status).toBe(409);
     expect(res.body.type).toMatch(/time-lock-active/);
-  });
-});
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Integration tests — v2/bbs-credentials
-// ─────────────────────────────────────────────────────────────────────────────
-
-import bbsCredentialsRouter, { _bbsStore } from '../src/routes/v2/bbsCredentials.js';
-
-const bbsApp = express();
-bbsApp.use(express.json());
-bbsApp.use('/api/v2/bbs-credentials', bbsCredentialsRouter);
-
-describe('/api/v2/bbs-credentials', () => {
-  beforeEach(() => {
-    _bbsStore.clear();
-  });
-
-  it('POST issues a BBS+ credential with v2 field names', async () => {
-    const res = await request(bbsApp).post('/api/v2/bbs-credentials').send({
-      stellar_address: 'GABC',
-      claim_type: 'degree',
-      metadata_hash: 'sha256:abc',
-      issuer_key: 'bbs-key-001',
-    });
-    expect(res.status).toBe(201);
-    expect(res.body.stellar_address).toBe('GABC');   // v2 field name
-    expect(res.body.metadata_hash).toBe('sha256:abc'); // v2 field name
-    expect(res.body.address).toBeUndefined();          // old field absent
-    expect(res.body.metadata).toBeUndefined();          // old field absent
-    expect(res.body.ok).toBeUndefined();               // no envelope
-  });
-
-  it('POST returns 400 Problem Details for missing stellar_address', async () => {
-    const res = await request(bbsApp).post('/api/v2/bbs-credentials').send({
-      claim_type: 'degree',
-      metadata_hash: 'sha256:abc',
-      issuer_key: 'key',
-    });
-    expect(res.status).toBe(400);
-    expect(res.body.type).toMatch(/missing-parameter/);
-  });
-
-  it('GET list returns cursor (not next_cursor)', async () => {
-    await request(bbsApp).post('/api/v2/bbs-credentials').send({
-      stellar_address: 'GABC',
-      claim_type: 'degree',
-      metadata_hash: 'h1',
-      issuer_key: 'k',
-    });
-    const res = await request(bbsApp).get('/api/v2/bbs-credentials');
-    expect(res.status).toBe(200);
-    expect(res.body).toHaveProperty('cursor');
-    expect(res.body.next_cursor).toBeUndefined();
-  });
-
-  it('GET /:id returns the credential', async () => {
-    const createRes = await request(bbsApp).post('/api/v2/bbs-credentials').send({
-      stellar_address: 'GXYZ',
-      claim_type: 'license',
-      metadata_hash: 'h2',
-      issuer_key: 'k',
-    });
-    const id = (createRes.body as { id: string }).id;
-    const res = await request(bbsApp).get(`/api/v2/bbs-credentials/${id}`);
-    expect(res.status).toBe(200);
-    expect(res.body.claim_type).toBe('license');
-  });
-
-  it('POST /:id/present returns a presentation', async () => {
-    const createRes = await request(bbsApp).post('/api/v2/bbs-credentials').send({
-      stellar_address: 'GABC',
-      claim_type: 'degree',
-      metadata_hash: 'h3',
-      issuer_key: 'k',
-    });
-    const id = (createRes.body as { id: string }).id;
-    const res = await request(bbsApp)
-      .post(`/api/v2/bbs-credentials/${id}/present`)
-      .send({ disclosed_attributes: ['claim_type'] });
-    expect(res.status).toBe(201);
-    expect(res.body.presentation_proof).toBeDefined();
-    expect(res.body.disclosed_attributes).toEqual(['claim_type']);
-  });
-
-  it('POST /:id/present returns 400 when disclosed_attributes is empty', async () => {
-    const createRes = await request(bbsApp).post('/api/v2/bbs-credentials').send({
-      stellar_address: 'GABC',
-      claim_type: 'degree',
-      metadata_hash: 'h4',
-      issuer_key: 'k',
-    });
-    const id = (createRes.body as { id: string }).id;
-    const res = await request(bbsApp)
-      .post(`/api/v2/bbs-credentials/${id}/present`)
-      .send({ disclosed_attributes: [] });
-    expect(res.status).toBe(400);
-    expect(res.body.type).toMatch(/missing-parameter/);
   });
 });

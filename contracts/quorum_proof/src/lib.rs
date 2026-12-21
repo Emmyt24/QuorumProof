@@ -33157,6 +33157,17 @@ mod tests_issue_1596;
 #[path = "tests_issue_1597.rs"]
 mod tests_issue_1597;
 
+// Issue #2183: these modules were never compiled, so their helpers had no test
+// coverage. They are declared here so `tests_issue_2183` can exercise them.
+#[allow(dead_code)]
+mod slice_failover;
+#[allow(dead_code)]
+mod slice_failover_helpers;
+
+#[cfg(test)]
+#[path = "tests_issue_2183.rs"]
+mod tests_issue_2183;
+
 #[cfg(test)]
 #[path = "tests_issue_1730.rs"]
 mod tests_issue_1730;
