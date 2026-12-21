@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { AppLayout } from "./AppLayout";
+import { AppLayout } from "../src/components/AppLayout";
 
 /**
  * AppLayoutExample — demonstrates AppLayout wrapping a sample page.

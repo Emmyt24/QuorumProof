@@ -48,17 +48,19 @@ fn starts_with_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 /// Issue #1405: shared length/scheme validation for a metadata URI's raw
-/// bytes, used by both `mint()` and `set_sbt_metadata_uri`. Panics if
-/// `uri_bytes` exceeds `MAX_METADATA_URI_LEN` or doesn't start with
-/// `https://`/`ipfs://` (case-insensitive).
-fn validate_metadata_uri(uri_bytes: &[u8]) {
+/// bytes, used by both `mint()` and `set_sbt_metadata_uri`. Aborts with
+/// `ContractError::MetadataUriTooLong` if `uri_bytes` exceeds
+/// `MAX_METADATA_URI_LEN`, or `ContractError::MetadataUriInvalidScheme` if it
+/// doesn't start with `https://`/`ipfs://` (case-insensitive).
+/// Issue #2174: typed errors instead of raw string panics.
+fn validate_metadata_uri(env: &Env, uri_bytes: &[u8]) {
     if uri_bytes.len() > MAX_METADATA_URI_LEN {
-        panic!("metadata_uri exceeds 256 characters");
+        panic_with_error!(env, ContractError::MetadataUriTooLong);
     }
     let valid_scheme = starts_with_ignore_ascii_case(uri_bytes, b"https://")
         || starts_with_ignore_ascii_case(uri_bytes, b"ipfs://");
     if !valid_scheme {
-        panic!("metadata_uri must be HTTPS or IPFS");
+        panic_with_error!(env, ContractError::MetadataUriInvalidScheme);
     }
 }
 
@@ -118,6 +120,12 @@ pub enum ContractError {
     /// No pending co-owner proposal exists for this SBT (or it names a
     /// different candidate). Renumbered from 28, which `BatchTooLarge` now uses.
     CoOwnerProposalNotFound = 29,
+    /// Issue #2174: The contract is paused by the admin; state-mutating calls are blocked.
+    ContractPaused = 30,
+    /// Issue #2174: `metadata_uri` exceeds `MAX_METADATA_URI_LEN` bytes.
+    MetadataUriTooLong = 31,
+    /// Issue #2174: `metadata_uri` does not start with `https://` or `ipfs://`.
+    MetadataUriInvalidScheme = 32,
 }
 
 #[contracttype]
@@ -637,7 +645,7 @@ impl SbtRegistryContract {
         owner.require_auth();
 
         if Self::is_paused(env.clone()) {
-            panic!("contract is paused");
+            panic_with_error!(&env, ContractError::ContractPaused);
         }
 
         if env.storage().instance().has(&DataKey::Blacklist(owner.clone())) {
@@ -650,12 +658,12 @@ impl SbtRegistryContract {
         {
             let uri_len = metadata_uri.len() as usize;
             if uri_len > MAX_METADATA_URI_LEN {
-                panic!("metadata_uri exceeds 256 characters");
+                panic_with_error!(&env, ContractError::MetadataUriTooLong);
             }
             let mut uri_buf = [0u8; MAX_METADATA_URI_LEN];
             let uri_slice = &mut uri_buf[..uri_len];
             metadata_uri.copy_into_slice(uri_slice);
-            validate_metadata_uri(uri_slice);
+            validate_metadata_uri(&env, uri_slice);
         }
 
         // Cross-contract: verify credential exists and is not revoked.
@@ -903,6 +911,7 @@ impl SbtRegistryContract {
         env.storage()
             .persistent()
             .set(&DataKey::Delegation(token_id), &delegation);
+            env.storage().persistent().extend_ttl(&DataKey::Delegation(token_id), STANDARD_TTL, EXTENDED_TTL);
 
         let mut topics: Vec<soroban_sdk::Val> = Vec::new(&env);
         topics.push_back(symbol_short!("delegate").into_val(&env));
@@ -1084,6 +1093,7 @@ impl SbtRegistryContract {
         env.storage()
             .persistent()
             .set(&DataKey::OwnerTokens(owner.clone()), &owner_tokens);
+            env.storage().persistent().extend_ttl(&DataKey::OwnerTokens(owner.clone()), STANDARD_TTL, EXTENDED_TTL);
 
         let mut topics: Vec<soroban_sdk::Val> = Vec::new(&env);
         topics.push_back(symbol_short!("burn").into_val(&env));
@@ -1270,7 +1280,7 @@ impl SbtRegistryContract {
         holder.require_auth();
 
         if Self::is_paused(env.clone()) {
-            panic!("contract is paused");
+            panic_with_error!(&env, ContractError::ContractPaused);
         }
 
         // Validate proof is non-empty (stub: any non-empty bytes accepted).
@@ -1313,6 +1323,7 @@ impl SbtRegistryContract {
         env.storage()
             .persistent()
             .set(&DataKey::OwnerTokens(owner.clone()), &owner_tokens);
+            env.storage().persistent().extend_ttl(&DataKey::OwnerTokens(owner.clone()), STANDARD_TTL, EXTENDED_TTL);
 
         // Emit BurnEvent with sbt_id, holder, and timestamp.
         let burn_event = BurnEvent {
@@ -1371,6 +1382,7 @@ impl SbtRegistryContract {
         env.storage()
             .persistent()
             .set(&DataKey::OwnerTokens(old_owner.clone()), &old_tokens);
+            env.storage().persistent().extend_ttl(&DataKey::OwnerTokens(old_owner.clone()), STANDARD_TTL, EXTENDED_TTL);
         env.storage()
             .persistent()
             .remove(&DataKey::Delegation(token_id));
@@ -1384,9 +1396,11 @@ impl SbtRegistryContract {
         env.storage()
             .persistent()
             .set(&DataKey::Token(token_id), &token);
+            env.storage().persistent().extend_ttl(&DataKey::Token(token_id), STANDARD_TTL, EXTENDED_TTL);
         env.storage()
             .persistent()
             .set(&DataKey::Owner(token_id), &new_owner);
+            env.storage().persistent().extend_ttl(&DataKey::Owner(token_id), STANDARD_TTL, EXTENDED_TTL);
         let mut new_tokens: Vec<u64> = env
             .storage()
             .persistent()
@@ -1396,6 +1410,7 @@ impl SbtRegistryContract {
         env.storage()
             .persistent()
             .set(&DataKey::OwnerTokens(new_owner.clone()), &new_tokens);
+            env.storage().persistent().extend_ttl(&DataKey::OwnerTokens(new_owner.clone()), STANDARD_TTL, EXTENDED_TTL);
         env.storage().instance().set(
             &DataKey::OwnerCredential(new_owner.clone(), token.credential_id),
             &token_id,
@@ -1443,6 +1458,7 @@ impl SbtRegistryContract {
         env.storage()
             .persistent()
             .set(&DataKey::OwnerTokens(old_owner.clone()), &old_tokens);
+            env.storage().persistent().extend_ttl(&DataKey::OwnerTokens(old_owner.clone()), STANDARD_TTL, EXTENDED_TTL);
         env.storage()
             .persistent()
             .remove(&DataKey::Delegation(token_id));
@@ -1456,9 +1472,11 @@ impl SbtRegistryContract {
         env.storage()
             .persistent()
             .set(&DataKey::Token(token_id), &token);
+            env.storage().persistent().extend_ttl(&DataKey::Token(token_id), STANDARD_TTL, EXTENDED_TTL);
         env.storage()
             .persistent()
             .set(&DataKey::Owner(token_id), &new_owner);
+            env.storage().persistent().extend_ttl(&DataKey::Owner(token_id), STANDARD_TTL, EXTENDED_TTL);
         let mut new_tokens: Vec<u64> = env
             .storage()
             .persistent()
@@ -1468,6 +1486,7 @@ impl SbtRegistryContract {
         env.storage()
             .persistent()
             .set(&DataKey::OwnerTokens(new_owner.clone()), &new_tokens);
+            env.storage().persistent().extend_ttl(&DataKey::OwnerTokens(new_owner.clone()), STANDARD_TTL, EXTENDED_TTL);
         env.storage().instance().set(
             &DataKey::OwnerCredential(new_owner.clone(), token.credential_id),
             &token_id,
@@ -1507,6 +1526,7 @@ impl SbtRegistryContract {
         env.storage()
             .persistent()
             .set(&DataKey::CoOwnerProposal(token_id), &candidate);
+            env.storage().persistent().extend_ttl(&DataKey::CoOwnerProposal(token_id), STANDARD_TTL, EXTENDED_TTL);
 
         let mut topics: Vec<soroban_sdk::Val> = Vec::new(&env);
         topics.push_back(symbol_short!("prop_co").into_val(&env));
@@ -1594,6 +1614,7 @@ impl SbtRegistryContract {
         env.storage()
             .persistent()
             .set(&DataKey::Token(token_id), &token);
+            env.storage().persistent().extend_ttl(&DataKey::Token(token_id), STANDARD_TTL, EXTENDED_TTL);
 
         let mut topics: Vec<soroban_sdk::Val> = Vec::new(env);
         topics.push_back(symbol_short!("set_co").into_val(env));
@@ -1635,6 +1656,7 @@ impl SbtRegistryContract {
         env.storage()
             .persistent()
             .set(&DataKey::Token(token_id), &token);
+            env.storage().persistent().extend_ttl(&DataKey::Token(token_id), STANDARD_TTL, EXTENDED_TTL);
 
         let mut topics: Vec<soroban_sdk::Val> = Vec::new(&env);
         topics.push_back(symbol_short!("rm_co").into_val(&env));
@@ -1653,7 +1675,7 @@ impl SbtRegistryContract {
     /// - "token not found" if `token_id` does not exist.
     pub fn transfer_ownership_dual(env: Env, token_id: u64, new_owner: Address) {
         if Self::is_paused(env.clone()) {
-            panic!("contract is paused");
+            panic_with_error!(&env, ContractError::ContractPaused);
         }
 
         let mut token: SoulboundToken = env
@@ -1679,6 +1701,7 @@ impl SbtRegistryContract {
         env.storage()
             .persistent()
             .set(&DataKey::OwnerTokens(old_owner.clone()), &old_tokens);
+            env.storage().persistent().extend_ttl(&DataKey::OwnerTokens(old_owner.clone()), STANDARD_TTL, EXTENDED_TTL);
         env.storage().instance().remove(&DataKey::OwnerCredential(
             old_owner.clone(),
             token.credential_id,
@@ -1689,9 +1712,11 @@ impl SbtRegistryContract {
         env.storage()
             .persistent()
             .set(&DataKey::Token(token_id), &token);
+            env.storage().persistent().extend_ttl(&DataKey::Token(token_id), STANDARD_TTL, EXTENDED_TTL);
         env.storage()
             .persistent()
             .set(&DataKey::Owner(token_id), &new_owner);
+            env.storage().persistent().extend_ttl(&DataKey::Owner(token_id), STANDARD_TTL, EXTENDED_TTL);
         let mut new_tokens: Vec<u64> = env
             .storage()
             .persistent()
@@ -1701,6 +1726,7 @@ impl SbtRegistryContract {
         env.storage()
             .persistent()
             .set(&DataKey::OwnerTokens(new_owner.clone()), &new_tokens);
+            env.storage().persistent().extend_ttl(&DataKey::OwnerTokens(new_owner.clone()), STANDARD_TTL, EXTENDED_TTL);
         env.storage().instance().set(
             &DataKey::OwnerCredential(new_owner.clone(), token.credential_id),
             &token_id,
@@ -2137,9 +2163,11 @@ impl SbtRegistryContract {
             env.storage()
                 .persistent()
                 .set(&DataKey::Token(token_id), &token);
+                env.storage().persistent().extend_ttl(&DataKey::Token(token_id), STANDARD_TTL, EXTENDED_TTL);
             env.storage()
                 .persistent()
                 .set(&DataKey::Owner(token_id), &new_owner);
+                env.storage().persistent().extend_ttl(&DataKey::Owner(token_id), STANDARD_TTL, EXTENDED_TTL);
 
             // Remove from old owner's mapping
             env.storage().instance().remove(&DataKey::OwnerCredential(
@@ -2643,6 +2671,7 @@ impl SbtRegistryContract {
             env.storage()
                 .persistent()
                 .set(&DataKey::OwnerTokens(entry.caller.clone()), &owner_tokens);
+                env.storage().persistent().extend_ttl(&DataKey::OwnerTokens(entry.caller.clone()), STANDARD_TTL, EXTENDED_TTL);
 
             let burn_event = BurnEvent {
                 sbt_id: entry.token_id,
@@ -2723,6 +2752,7 @@ impl SbtRegistryContract {
             env.storage()
                 .persistent()
                 .set(&DataKey::OwnerTokens(old_owner.clone()), &old_tokens);
+                env.storage().persistent().extend_ttl(&DataKey::OwnerTokens(old_owner.clone()), STANDARD_TTL, EXTENDED_TTL);
             env.storage()
                 .persistent()
                 .remove(&DataKey::Delegation(entry.token_id));
@@ -2736,9 +2766,11 @@ impl SbtRegistryContract {
             env.storage()
                 .persistent()
                 .set(&DataKey::Token(entry.token_id), &token);
+                env.storage().persistent().extend_ttl(&DataKey::Token(entry.token_id), STANDARD_TTL, EXTENDED_TTL);
             env.storage()
                 .persistent()
                 .set(&DataKey::Owner(entry.token_id), &entry.new_owner);
+                env.storage().persistent().extend_ttl(&DataKey::Owner(entry.token_id), STANDARD_TTL, EXTENDED_TTL);
             let mut new_tokens: Vec<u64> = env
                 .storage()
                 .persistent()
@@ -2748,6 +2780,7 @@ impl SbtRegistryContract {
             env.storage()
                 .persistent()
                 .set(&DataKey::OwnerTokens(entry.new_owner.clone()), &new_tokens);
+                env.storage().persistent().extend_ttl(&DataKey::OwnerTokens(entry.new_owner.clone()), STANDARD_TTL, EXTENDED_TTL);
             env.storage().instance().set(
                 &DataKey::OwnerCredential(entry.new_owner.clone(), token.credential_id),
                 &entry.token_id,
@@ -2904,14 +2937,14 @@ impl SbtRegistryContract {
         // before copying into it.
         let uri_len = metadata_uri.len() as usize;
         if uri_len > MAX_METADATA_URI_LEN {
-            panic!("metadata_uri exceeds 256 characters");
+            panic_with_error!(&env, ContractError::MetadataUriTooLong);
         }
 
         // Copy into a fixed buffer so the scheme can be inspected without alloc.
         let mut uri_buf = [0u8; MAX_METADATA_URI_LEN];
         let uri_bytes = &mut uri_buf[..uri_len];
         metadata_uri.copy_into_slice(uri_bytes);
-        validate_metadata_uri(uri_bytes);
+        validate_metadata_uri(&env, uri_bytes);
 
         // Get the SBT to verify it exists
         let sbt: SoulboundToken = env
@@ -3025,6 +3058,7 @@ impl SbtRegistryContract {
         env.storage()
             .persistent()
             .set(&DataKey::Token(old_sbt_id), &old_sbt);
+            env.storage().persistent().extend_ttl(&DataKey::Token(old_sbt_id), STANDARD_TTL, EXTENDED_TTL);
 
         Self::log_sbt_activity(&env, old_sbt_id, symbol_short!("upgrade"), issuer.clone());
         Self::log_sbt_activity(&env, new_sbt_id, symbol_short!("new"), issuer);
@@ -3429,6 +3463,7 @@ impl SbtRegistryContract {
         env.storage()
             .persistent()
             .set(&DataKey::ClawbackRequest(clawback_id), &request);
+            env.storage().persistent().extend_ttl(&DataKey::ClawbackRequest(clawback_id), STANDARD_TTL, EXTENDED_TTL);
         env.storage()
             .persistent()
             .remove(&DataKey::PendingClawbackBySbt(request.sbt_id));
@@ -3718,7 +3753,7 @@ impl SbtRegistryContract {
         proof: Bytes,
     ) {
         if Self::is_paused(env.clone()) {
-            panic!("contract is paused");
+            panic_with_error!(&env, ContractError::ContractPaused);
         }
 
         attestor.require_auth();
@@ -3764,15 +3799,18 @@ impl SbtRegistryContract {
         env.storage()
             .persistent()
             .set(&DataKey::OwnerTokens(old_owner.clone()), &old_tokens);
+            env.storage().persistent().extend_ttl(&DataKey::OwnerTokens(old_owner.clone()), STANDARD_TTL, EXTENDED_TTL);
 
         // Add to new holder's list
         token.owner = new_holder.clone();
         env.storage()
             .persistent()
             .set(&DataKey::Token(sbt_id), &token);
+            env.storage().persistent().extend_ttl(&DataKey::Token(sbt_id), STANDARD_TTL, EXTENDED_TTL);
         env.storage()
             .persistent()
             .set(&DataKey::Owner(sbt_id), &new_holder);
+            env.storage().persistent().extend_ttl(&DataKey::Owner(sbt_id), STANDARD_TTL, EXTENDED_TTL);
 
         let mut new_tokens: Vec<u64> = env
             .storage()
@@ -3783,6 +3821,7 @@ impl SbtRegistryContract {
         env.storage()
             .persistent()
             .set(&DataKey::OwnerTokens(new_holder.clone()), &new_tokens);
+            env.storage().persistent().extend_ttl(&DataKey::OwnerTokens(new_holder.clone()), STANDARD_TTL, EXTENDED_TTL);
 
         env.storage().instance().set(
             &DataKey::OwnerCredential(new_holder.clone(), token.credential_id),
@@ -3795,6 +3834,7 @@ impl SbtRegistryContract {
         env.storage()
             .persistent()
             .set(&DataKey::AttestorDelegation(sbt_id), &updated_delegation);
+            env.storage().persistent().extend_ttl(&DataKey::AttestorDelegation(sbt_id), STANDARD_TTL, EXTENDED_TTL);
 
         // Remove old owner's credential mapping
         env.storage().instance().remove(&DataKey::OwnerCredential(
@@ -3900,6 +3940,7 @@ impl SbtRegistryContract {
             env.storage()
                 .persistent()
                 .set(&DataKey::SbtAttributeKeys(sbt_id), &keys);
+                env.storage().persistent().extend_ttl(&DataKey::SbtAttributeKeys(sbt_id), STANDARD_TTL, EXTENDED_TTL);
         }
 
         if !private {
@@ -3947,6 +3988,7 @@ impl SbtRegistryContract {
             env.storage()
                 .persistent()
                 .set(&DataKey::SbtAttributeKeys(sbt_id), &keys);
+                env.storage().persistent().extend_ttl(&DataKey::SbtAttributeKeys(sbt_id), STANDARD_TTL, EXTENDED_TTL);
         }
     }
 
@@ -4088,6 +4130,11 @@ impl SbtRegistryContract {
                 &DataKey::MarketplaceIndex(marketplace_id.clone()),
                 &marketplace_ids,
             );
+            env.storage().persistent().extend_ttl(
+                &DataKey::MarketplaceIndex(marketplace_id.clone()),
+                STANDARD_TTL,
+                EXTENDED_TTL,
+            );
         }
 
         let mut sbt_markets: Vec<Bytes> = env
@@ -4100,6 +4147,7 @@ impl SbtRegistryContract {
             env.storage()
                 .persistent()
                 .set(&DataKey::SbtMarketplaces(sbt_id), &sbt_markets);
+                env.storage().persistent().extend_ttl(&DataKey::SbtMarketplaces(sbt_id), STANDARD_TTL, EXTENDED_TTL);
         }
 
         let mut registry: Vec<u64> = env
@@ -4165,6 +4213,7 @@ impl SbtRegistryContract {
                 env.storage()
                     .persistent()
                     .set(&DataKey::MarketplaceIndex(marketplace_id.clone()), &ids);
+                    env.storage().persistent().extend_ttl(&DataKey::MarketplaceIndex(marketplace_id.clone()), STANDARD_TTL, EXTENDED_TTL);
             }
         }
 
@@ -4178,6 +4227,7 @@ impl SbtRegistryContract {
                 env.storage()
                     .persistent()
                     .set(&DataKey::SbtMarketplaces(sbt_id), &markets);
+                    env.storage().persistent().extend_ttl(&DataKey::SbtMarketplaces(sbt_id), STANDARD_TTL, EXTENDED_TTL);
             }
         }
     }
@@ -4281,6 +4331,7 @@ impl SbtRegistryContract {
         env.storage()
             .persistent()
             .set(&DataKey::CommitmentNonce(sbt_id), &nonce);
+            env.storage().persistent().extend_ttl(&DataKey::CommitmentNonce(sbt_id), STANDARD_TTL, EXTENDED_TTL);
 
         let mut preimage = Bytes::new(&env);
         preimage.append(&Bytes::from_slice(&env, &sbt_id.to_be_bytes()));
@@ -4437,7 +4488,7 @@ mod tests {
     use super::*;
     use super::mock_quorum_proof::{QuorumProofContract, QuorumProofContractClient};
     use soroban_sdk::testutils::{Address as _, Events as _, Ledger as _};
-    use soroban_sdk::{BytesN, FromVal, TryFromVal};
+    use soroban_sdk::{vec, BytesN, FromVal, TryFromVal};
     use std::string::ToString;
 
     // --- Deployment verification tests ---
@@ -7095,7 +7146,7 @@ mod tests {
         let token_id = client.mint(&owner, &cred_id, &uri);
 
         let new_owner = Address::generate(&env);
-        let entries = vec![
+        let entries = soroban_sdk::vec![
             &env,
             BatchTransferEntry {
                 token_id,
@@ -7123,7 +7174,7 @@ mod tests {
         let token_id = client.mint(&owner, &cred_id, &uri);
 
         let new_owner = Address::generate(&env);
-        let entries = vec![
+        let entries = soroban_sdk::vec![
             &env,
             BatchTransferEntry {
                 token_id,
@@ -7148,7 +7199,7 @@ mod tests {
         let token_id = client.mint(&owner, &cred_id, &uri);
 
         let new_owner = Address::generate(&env);
-        let entries = vec![
+        let entries = soroban_sdk::vec![
             &env,
             BatchTransferEntry {
                 token_id,
@@ -7300,7 +7351,6 @@ mod tests {
     // --- Issue #1405: mint() validates metadata_uri length/scheme ---
 
     #[test]
-    #[should_panic(expected = "metadata_uri exceeds 256 characters")]
     fn test_mint_rejects_oversized_metadata_uri() {
         let env = Env::default();
         env.mock_all_auths();
@@ -7316,11 +7366,12 @@ mod tests {
         long_uri.resize(300, b'a');
         let uri = Bytes::from_slice(&env, &long_uri);
 
-        client.mint(&owner, &cred_id, &uri);
+        // Issue #2174: typed error instead of a raw string panic.
+        let res = client.try_mint(&owner, &cred_id, &uri);
+        assert_eq!(res.unwrap_err().unwrap(), soroban_sdk::Error::from_contract_error(ContractError::MetadataUriTooLong as u32));
     }
 
     #[test]
-    #[should_panic(expected = "metadata_uri must be HTTPS or IPFS")]
     fn test_mint_rejects_invalid_scheme_metadata_uri() {
         let env = Env::default();
         env.mock_all_auths();
@@ -7332,7 +7383,39 @@ mod tests {
         let cred_id = qp_client.issue_credential(&issuer, &owner, &1u32, &meta, &None, &0u64);
 
         let uri = Bytes::from_slice(&env, b"ftp://example.com/meta.json");
-        client.mint(&owner, &cred_id, &uri);
+        // Issue #2174: typed error instead of a raw string panic.
+        let res = client.try_mint(&owner, &cred_id, &uri);
+        assert_eq!(res.unwrap_err().unwrap(), soroban_sdk::Error::from_contract_error(ContractError::MetadataUriInvalidScheme as u32));
+    }
+
+    #[test]
+    fn test_paused_mint_returns_contract_paused_error() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, admin, qp_client, _qp_id) = setup_with_qp(&env);
+
+        let issuer = Address::generate(&env);
+        let owner = Address::generate(&env);
+        let meta = soroban_sdk::Bytes::from_slice(&env, b"ipfs://meta");
+        let cred_id = qp_client.issue_credential(&issuer, &owner, &1u32, &meta, &None, &0u64);
+
+        client.pause(&admin);
+        let uri = Bytes::from_slice(&env, b"ipfs://QmSBT");
+        let res = client.try_mint(&owner, &cred_id, &uri);
+        assert_eq!(res.unwrap_err().unwrap(), soroban_sdk::Error::from_contract_error(ContractError::ContractPaused as u32));
+    }
+
+    #[test]
+    fn test_paused_burn_returns_contract_paused_error() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, admin, _qp_client, _qp_id) = setup_with_qp(&env);
+
+        client.pause(&admin);
+        let holder = Address::generate(&env);
+        let proof = Bytes::from_slice(&env, b"proof");
+        let res = client.try_burn_sbt(&holder, &1u64, &proof);
+        assert_eq!(res.unwrap_err().unwrap(), soroban_sdk::Error::from_contract_error(ContractError::ContractPaused as u32));
     }
 
     // ── Issue #1956: Pending-clawback index — Map-based, O(1) insert/remove ──
@@ -7359,6 +7442,9 @@ mod tests {
         const N: u64 = 50;
 
         let env = Env::default();
+        // N mints + clawbacks exceed the default test budget; this test checks index
+        // contents, not metering, so lift the limit (same as the batch test above).
+        env.budget().reset_unlimited();
         env.mock_all_auths();
         let (client, _admin, qp_client, _qp_id) = setup_with_qp(&env);
 
@@ -7564,5 +7650,218 @@ mod tests_governance_1511 {
         // Silence unused var warning
         let _ = qp_id;
         let _ = admin2;
+    }
+}
+
+/// Issue #2171: ledger-advance tests proving the sensitive persistent key families
+/// survive past the default persistent TTL once extended.
+///
+/// `ADVANCE` is well above the test env's default persistent TTL (4096 ledgers),
+/// so an entry written without `extend_ttl` would be archived and the read would
+/// fail. It stays below `EXTENDED_TTL`, so an extended entry must still be live.
+#[cfg(test)]
+mod tests_ttl_2171 {
+    use super::*;
+    use super::mock_quorum_proof::{QuorumProofContract, QuorumProofContractClient};
+    use soroban_sdk::testutils::{Address as _, Ledger as _};
+    use soroban_sdk::{Address, Bytes, Env};
+
+    const ADVANCE: u32 = 100_000;
+
+    fn setup(env: &Env) -> (SbtRegistryContractClient, Address, QuorumProofContractClient) {
+        env.mock_all_auths();
+        let qp_id = env.register_contract(None, QuorumProofContract);
+        let qp_client = QuorumProofContractClient::new(env, &qp_id);
+        let admin = Address::generate(env);
+        qp_client.initialize(&admin);
+        let sbt_id = env.register_contract(None, SbtRegistryContract);
+        let client = SbtRegistryContractClient::new(env, &sbt_id);
+        client.initialize(&admin, &qp_id);
+        (client, admin, qp_client)
+    }
+
+    /// Advance the ledger. Contract instances are extended first so that only the
+    /// persistent key families under test can be affected by the advance.
+    fn advance_ledger(env: &Env, contracts: &[&Address]) {
+        for id in contracts {
+            env.as_contract(id, || {
+                env.storage().instance().extend_ttl(EXTENDED_TTL, EXTENDED_TTL);
+            });
+        }
+        env.ledger()
+            .with_mut(|li| li.sequence_number += ADVANCE);
+    }
+
+    /// Mint an SBT for a fresh owner; returns (token_id, owner).
+    fn mint_for_owner(
+        env: &Env,
+        client: &SbtRegistryContractClient,
+        qp_client: &QuorumProofContractClient,
+    ) -> (u64, Address) {
+        let issuer = Address::generate(env);
+        let owner = Address::generate(env);
+        let meta = Bytes::from_slice(env, b"ipfs://meta");
+        let cred_id = qp_client.issue_credential(&issuer, &owner, &1u32, &meta, &None, &0u64);
+        let uri = Bytes::from_slice(env, b"ipfs://QmSBT");
+        (client.mint(&owner, &cred_id, &uri), owner)
+    }
+
+    // Ownership records: Token, Owner and OwnerTokens.
+    #[test]
+    fn test_ownership_records_survive_ledger_advance() {
+        let env = Env::default();
+        let (client, _admin, qp_client) = setup(&env);
+        let (token_id, owner) = mint_for_owner(&env, &client, &qp_client);
+
+        advance_ledger(&env, &[&client.address, &qp_client.address]);
+
+        assert_eq!(client.get_token(&token_id).owner, owner);
+        assert!(client.get_tokens_by_owner(&owner).contains(token_id));
+    }
+
+    // Revocation records: RevocationReason.
+    #[test]
+    fn test_revocation_record_survives_ledger_advance() {
+        let env = Env::default();
+        let (client, admin, qp_client) = setup(&env);
+        let (token_id, _owner) = mint_for_owner(&env, &client, &qp_client);
+        client.record_revocation_reason(&admin, &token_id, &Bytes::from_slice(&env, b"fraud"));
+
+        advance_ledger(&env, &[&client.address, &qp_client.address]);
+
+        let record = client.get_revocation_reason(&token_id);
+        assert_eq!(record.sbt_id, token_id);
+    }
+
+    // Clawback records: ClawbackRequest, PendingClawbackBySbt and the PendingClawbacks index.
+    #[test]
+    fn test_clawback_records_survive_ledger_advance() {
+        let env = Env::default();
+        let (client, _admin, qp_client) = setup(&env);
+        let (token_id, _owner) = mint_for_owner(&env, &client, &qp_client);
+        let issuer = Address::generate(&env);
+        let clawback_id = client.initiate_sbt_clawback(
+            &issuer,
+            &token_id,
+            &Bytes::from_slice(&env, b"reason"),
+            &3600u64,
+        );
+
+        advance_ledger(&env, &[&client.address, &qp_client.address]);
+
+        assert_eq!(client.get_clawback_request(&clawback_id).id, clawback_id);
+        assert!(client.get_pending_clawbacks().contains(clawback_id));
+    }
+}
+
+/// Issue #2176: unauthorised-caller tests for state-changing SBT entry points
+/// that gate on ownership or admin role. Each test uses a stranger (not the
+/// token owner / admin) and asserts the contract rejects the call.
+#[cfg(test)]
+mod tests_issue_2176 {
+    use super::*;
+    use super::mock_quorum_proof::{QuorumProofContract, QuorumProofContractClient};
+    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::{Address, Bytes, Env};
+
+    fn setup(env: &Env) -> (SbtRegistryContractClient, Address, QuorumProofContractClient) {
+        env.mock_all_auths();
+        let qp_id = env.register_contract(None, QuorumProofContract);
+        let qp_client = QuorumProofContractClient::new(env, &qp_id);
+        let admin = Address::generate(env);
+        qp_client.initialize(&admin);
+
+        let sbt_id = env.register_contract(None, SbtRegistryContract);
+        let sbt_client = SbtRegistryContractClient::new(env, &sbt_id);
+        sbt_client.initialize(&admin, &qp_id);
+        (sbt_client, admin, qp_client)
+    }
+
+    /// Mint a token for `owner` and return its id.
+    fn mint_for(
+        env: &Env,
+        client: &SbtRegistryContractClient,
+        qp_client: &QuorumProofContractClient,
+        owner: &Address,
+    ) -> u64 {
+        let issuer = Address::generate(env);
+        let meta = Bytes::from_slice(env, b"ipfs://meta");
+        let cred_id = qp_client.issue_credential(&issuer, owner, &1u32, &meta, &None, &0u64);
+        client.mint(owner, &cred_id, &Bytes::from_slice(env, b"ipfs://QmSBT"))
+    }
+
+    #[test]
+    #[should_panic(expected = "HostError")]
+    fn test_update_metadata_non_owner_rejected() {
+        let env = Env::default();
+        let (client, _admin, qp_client) = setup(&env);
+        let owner = Address::generate(&env);
+        let token_id = mint_for(&env, &client, &qp_client, &owner);
+        let stranger = Address::generate(&env);
+        client.update_metadata(&stranger, &token_id, &Bytes::from_slice(&env, b"ipfs://hijack"));
+    }
+
+    #[test]
+    #[should_panic(expected = "HostError")]
+    fn test_set_co_owner_non_owner_rejected() {
+        let env = Env::default();
+        let (client, _admin, qp_client) = setup(&env);
+        let owner = Address::generate(&env);
+        let token_id = mint_for(&env, &client, &qp_client, &owner);
+        let stranger = Address::generate(&env);
+        let co_owner = Address::generate(&env);
+        client.set_co_owner(&stranger, &token_id, &co_owner);
+    }
+
+    #[test]
+    #[should_panic(expected = "HostError")]
+    fn test_update_sbt_metadata_commitment_non_owner_rejected() {
+        let env = Env::default();
+        let (client, _admin, qp_client) = setup(&env);
+        let owner = Address::generate(&env);
+        let token_id = mint_for(&env, &client, &qp_client, &owner);
+        let stranger = Address::generate(&env);
+        client.update_sbt_metadata_commitment(
+            &stranger,
+            &token_id,
+            &Bytes::from_slice(&env, &[0u8; 32]),
+            &Bytes::from_slice(&env, &[0u8; 64]),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "HostError")]
+    fn test_register_sbt_in_marketplace_non_owner_rejected() {
+        let env = Env::default();
+        let (client, _admin, qp_client) = setup(&env);
+        let owner = Address::generate(&env);
+        let token_id = mint_for(&env, &client, &qp_client, &owner);
+        let stranger = Address::generate(&env);
+        client.register_sbt_in_marketplace(
+            &stranger,
+            &token_id,
+            &Bytes::from_slice(&env, b"market-1"),
+            &Bytes::from_slice(&env, b"{}"),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "HostError")]
+    fn test_set_reputation_config_non_admin_rejected() {
+        let env = Env::default();
+        let (client, _admin, _qp_client) = setup(&env);
+        let stranger = Address::generate(&env);
+        client.set_reputation_config(&stranger, &1u32, &1u32);
+    }
+
+    /// Positive control: the owner can update metadata, so the rejection above
+    /// is caused by the caller's identity and not by a broken fixture.
+    #[test]
+    fn test_owner_can_update_metadata() {
+        let env = Env::default();
+        let (client, _admin, qp_client) = setup(&env);
+        let owner = Address::generate(&env);
+        let token_id = mint_for(&env, &client, &qp_client, &owner);
+        client.update_metadata(&owner, &token_id, &Bytes::from_slice(&env, b"ipfs://new"));
     }
 }

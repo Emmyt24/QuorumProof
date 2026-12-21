@@ -21,7 +21,7 @@ const WS_URL = getWebSocketUrl(import.meta.env.VITE_WS_URL)
 // Auth token from env — required by the server's /ws endpoint.
 // Set VITE_DASHBOARD_TOKEN to a valid operator token before running.
 const DASHBOARD_TOKEN =
-  (typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_DASHBOARD_TOKEN) || ''
+  (typeof import.meta !== 'undefined' && (import.meta.env?.VITE_DASHBOARD_TOKEN as string | undefined)) || ''
 
 // Reconnect back-off parameters
 const BACKOFF_BASE_MS = 3_000

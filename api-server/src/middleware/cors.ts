@@ -84,15 +84,53 @@ function isOriginAllowed(origin: string, config: CorsConfig): boolean {
 }
 
 /**
+ * Validate a CORS configuration. Throws a descriptive error on the first
+ * problem found, so misconfiguration fails at construction (startup) rather
+ * than producing headers the browser will reject at request time.
+ *
+ * Issue #2119: a wildcard origin cannot be combined with credentials
+ * (the CORS spec forbids `Access-Control-Allow-Origin: *` together with
+ * `Access-Control-Allow-Credentials: true`).
+ */
+export function validateCorsConfig(config: CorsConfig): void {
+  const { origins, credentials, maxAge } = config;
+
+  if (typeof origins === 'string') {
+    if (origins !== '*') {
+      throw new Error(`CORS: origins must be '*', an array of origins, or a function (got "${origins}")`);
+    }
+    if (credentials === true) {
+      throw new Error(
+        "CORS: credentials cannot be enabled with a wildcard origin ('*'). " +
+          'List explicit origins in CORS_ALLOWED_ORIGINS or disable CORS_CREDENTIALS.',
+      );
+    }
+  } else if (Array.isArray(origins)) {
+    if (origins.some((o) => typeof o !== 'string' || o.trim() === '')) {
+      throw new Error('CORS: every allowed origin must be a non-empty string');
+    }
+  } else if (typeof origins !== 'function') {
+    throw new Error('CORS: origins must be \'*\', an array of origins, or a function');
+  }
+
+  if (maxAge !== undefined && (!Number.isInteger(maxAge) || maxAge < 0)) {
+    throw new Error(`CORS: maxAge must be a non-negative integer number of seconds (got ${maxAge})`);
+  }
+}
+
+/**
  * Create a CORS middleware with the given configuration.
+ * The configuration is validated once here, at construction time.
  */
 export function createCors(config: CorsConfig) {
+  validateCorsConfig(config);
+
   const methods = (config.methods ?? DEFAULT_METHODS).join(', ');
   const allowedHeaders = (config.allowedHeaders ?? DEFAULT_ALLOWED_HEADERS).join(', ');
   const exposedHeaders = (config.exposedHeaders ?? DEFAULT_EXPOSED_HEADERS).join(', ');
   const maxAge = config.maxAge ?? DEFAULT_MAX_AGE;
 
-  // When wildcard is used, credentials cannot be supported per CORS spec.
+  // Validation above guarantees credentials are never requested with '*'.
   const useCredentials = config.credentials !== false && config.origins !== '*';
 
   return function corsMiddleware(req: Request, res: Response, next: NextFunction): void {
@@ -162,8 +200,19 @@ export function parseOriginsFromEnv(envValue?: string): string | string[] {
  */
 export function createCorsFromEnv(): ReturnType<typeof createCors> {
   const origins = parseOriginsFromEnv(process.env.CORS_ALLOWED_ORIGINS);
-  const credentials = process.env.CORS_CREDENTIALS !== 'false';
-  const maxAge = parseInt(process.env.CORS_MAX_AGE ?? String(DEFAULT_MAX_AGE), 10);
+
+  // Credentials default on for explicit origin lists and off for '*', since a
+  // wildcard can never carry credentials. An explicit CORS_CREDENTIALS=true
+  // with '*' is rejected at startup by validateCorsConfig.
+  const rawCredentials = process.env.CORS_CREDENTIALS;
+  const credentials = rawCredentials === undefined || rawCredentials.trim() === ''
+    ? origins !== '*'
+    : rawCredentials.trim() !== 'false';
+
+  const rawMaxAge = process.env.CORS_MAX_AGE;
+  const maxAge = rawMaxAge === undefined || rawMaxAge.trim() === ''
+    ? DEFAULT_MAX_AGE
+    : Number(rawMaxAge.trim());
 
   return createCors({ origins, credentials, maxAge });
 }

@@ -84,7 +84,7 @@ async function simulate<T>(method: string, args: xdr.ScVal[] = []): Promise<T> {
   const result = await server.simulateTransaction(tx);
 
   if (StellarRpc.Api.isSimulationError(result)) {
-    throw new Error(result.error ?? 'Simulation failed');
+    throw new Error(result.error || 'Simulation failed');
   }
   if (!result.result) throw new Error('No result returned from simulation');
 

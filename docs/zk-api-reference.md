@@ -466,7 +466,7 @@ pub struct ProofMetadata {
 
 #### `encrypt_metadata(admin: Address, credential_id: u64, claim_type: ClaimType)`
 
-Mark metadata as encrypted.
+Not implemented. Returns `ContractError::NotImplemented` (#1). Encrypt off-chain before storing metadata.
 
 **Auth:** `admin.require_auth()`
 
@@ -474,7 +474,7 @@ Mark metadata as encrypted.
 
 #### `decrypt_metadata(admin: Address, credential_id: u64, claim_type: ClaimType) -> ProofMetadata`
 
-Retrieve and decrypt metadata.
+Not implemented. Returns `ContractError::NotImplemented` (#1). Decrypt off-chain.
 
 **Auth:** `admin.require_auth()`
 
@@ -482,7 +482,7 @@ Retrieve and decrypt metadata.
 
 #### `compress_metadata(admin: Address, credential_id: u64, claim_type: ClaimType)`
 
-Mark metadata as compressed.
+Not implemented. Returns `ContractError::NotImplemented` (#1). Compress off-chain before storing metadata.
 
 **Auth:** `admin.require_auth()`
 
@@ -490,7 +490,7 @@ Mark metadata as compressed.
 
 #### `decompress_metadata(admin: Address, credential_id: u64, claim_type: ClaimType) -> ProofMetadata`
 
-Retrieve and decompress metadata.
+Not implemented. Returns `ContractError::NotImplemented` (#1). Decompress off-chain.
 
 **Auth:** `admin.require_auth()`
 

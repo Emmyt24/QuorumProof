@@ -144,6 +144,10 @@ export const components: ComponentsObject = {
     NotificationSendRequest: validationSchemas.notificationSend.body as SchemaObject,
     AnalyticsEventRequest: validationSchemas.analyticsEvent.body as SchemaObject,
     AuditVerifyRequest: validationSchemas.auditVerify.body as SchemaObject,
+    IpWhitelistAddRequest: validationSchemas.ipWhitelistAdd.body as SchemaObject,
+    IpWhitelistParam: validationSchemas.ipWhitelistParam.params as SchemaObject,
+    DashboardDisputeRequest: validationSchemas.dashboardDispute.body as SchemaObject,
+    DashboardAccessLogRequest: validationSchemas.dashboardAccessLog.body as SchemaObject,
 
     HealthStatus: {
       type: 'object',
@@ -389,13 +393,18 @@ export const components: ComponentsObject = {
       description: 'A BBS+ selective-disclosure presentation derived from a V2BbsCredential.',
       properties: {
         credential_id: { type: 'string' },
-        stellar_address: { type: 'string' },
-        claim_type: { type: 'string' },
+        issuer_key: { type: 'string', description: 'BBS+ issuer public key the proof verifies against.' },
+        presentation_context: { type: 'string', description: "Verifier-supplied nonce the proof is bound to." },
         disclosed_attributes: { type: 'array', items: { type: 'string' } },
+        disclosed_values: {
+          type: 'object',
+          additionalProperties: { type: 'string' },
+          description: 'Values of the disclosed attributes only.',
+        },
         presentation_proof: { type: 'string', description: 'Base64-encoded BBS+ presentation proof.' },
         created_at: { type: 'string', format: 'date-time' },
       },
-      required: ['credential_id', 'stellar_address', 'claim_type', 'disclosed_attributes', 'presentation_proof', 'created_at'],
+      required: ['credential_id', 'issuer_key', 'presentation_context', 'disclosed_attributes', 'disclosed_values', 'presentation_proof', 'created_at'],
     },
   },
 };

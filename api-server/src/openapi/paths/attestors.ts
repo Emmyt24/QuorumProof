@@ -66,7 +66,8 @@ export const attestorsPaths: PathsFragment = {
     post: {
       tags: ['Attestors'],
       summary: 'Record a heartbeat ping result for an attestor',
-      description: 'Called by the monitoring agent or the attestor node itself after each health-check probe.',
+      description: 'Called by the monitoring agent or the attestor node itself after each health-check probe. Requires a bearer token whose account has linked the attestor\'s Stellar address.',
+      security: [{ bearerAuth: [] }],
       parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
       requestBody: {
         required: true,
@@ -83,6 +84,8 @@ export const attestorsPaths: PathsFragment = {
       responses: {
         '204': { description: 'Recorded.' },
         '400': { description: 'Invalid body.', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
+        '401': { description: 'Missing or invalid bearer token.', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
+        '403': { description: 'Authenticated account is not linked to this attestor.', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
         '404': { description: 'Unknown attestor id.', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
       },
     },

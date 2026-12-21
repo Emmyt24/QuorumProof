@@ -99,6 +99,72 @@ const INITIAL_STATE: WizardState = {
   threshold: 1,
 };
 
+// ── Draft persistence ─────────────────────────────────────────────────────────
+// Only the step index and non-identifying settings are persisted. Subject
+// addresses, attestor addresses and metadata hashes stay in component memory.
+
+interface WizardDraft {
+  step: number;
+  credentialType: number;
+  threshold: number;
+}
+
+const MAX_DRAFT_STEP = 3;
+
+function isValidDraft(value: unknown): value is WizardDraft {
+  if (typeof value !== 'object' || value === null) return false;
+  const d = value as Record<string, unknown>;
+  return (
+    Number.isInteger(d.step) &&
+    Number.isInteger(d.credentialType) &&
+    Number.isInteger(d.threshold)
+  );
+}
+
+function readDraft(): WizardDraft | null {
+  try {
+    const raw = sessionStorage.getItem(STORAGE_KEY);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    return isValidDraft(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeDraft(draft: WizardDraft): void {
+  try {
+    sessionStorage.setItem(STORAGE_KEY, JSON.stringify(draft));
+  } catch {
+    // Storage unavailable (e.g. quota or privacy mode): the wizard still works in memory
+  }
+}
+
+function clearDraft(): void {
+  try {
+    sessionStorage.removeItem(STORAGE_KEY);
+  } catch {
+    // Ignore: nothing was persisted
+  }
+}
+
+function resolveInitialDraft(seed?: WizardSeed): { step: number; state: WizardState } {
+  // A seed (duplicate-from-template) takes priority over any saved draft
+  if (seed && Object.keys(seed).length > 0) {
+    return { step: 0, state: { ...INITIAL_STATE, ...seed } };
+  }
+  const draft = readDraft();
+  if (!draft) return { step: 0, state: INITIAL_STATE };
+  return {
+    step: Math.min(Math.max(draft.step, 0), MAX_DRAFT_STEP),
+    state: {
+      ...INITIAL_STATE,
+      credentialType: draft.credentialType,
+      threshold: draft.threshold,
+    },
+  };
+}
+
 // ── Validation ────────────────────────────────────────────────────────────────
 
 function isStellarAddress(s: string): boolean {
@@ -551,28 +617,34 @@ export function CredentialWizard({ issuerAddress, seed }: { issuerAddress: strin
   const navigate = useNavigate();
   const { addToast, removeToast } = useToast();
 
-  const [step, setStep] = useState(0);
-  const [state, setState] = useState<WizardState>(() => {
-    // A seed (duplicate-from-template) takes priority over any saved draft
-    if (seed && Object.keys(seed).length > 0) {
-      return { ...INITIAL_STATE, ...seed };
-    }
-    try {
-      const saved = sessionStorage.getItem(STORAGE_KEY);
-      return saved ? { ...INITIAL_STATE, ...JSON.parse(saved) } : INITIAL_STATE;
-    } catch {
-      return INITIAL_STATE;
-    }
-  });
+  const [initial] = useState(() => resolveInitialDraft(seed));
+  const [step, setStep] = useState(initial.step);
+  const [state, setState] = useState<WizardState>(initial.state);
   // Per-step error caches (only shown after "Next" is clicked)
   const [stepErrors, setStepErrors] = useState<StepErrors[]>([{}, {}, {}, {}]);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
-  // Auto-save draft to sessionStorage
+  // Auto-save only non-identifying draft fields (see WizardDraft)
   useEffect(() => {
-    sessionStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-  }, [state]);
+    writeDraft({
+      step,
+      credentialType: state.credentialType,
+      threshold: state.threshold,
+    });
+  }, [step, state.credentialType, state.threshold]);
+
+  // A draft belongs to the issuer that started it: discard it when the wallet changes
+  const draftOwnerRef = useRef(issuerAddress);
+  useEffect(() => {
+    if (draftOwnerRef.current === issuerAddress) return;
+    draftOwnerRef.current = issuerAddress;
+    clearDraft();
+    setState(INITIAL_STATE);
+    setStep(0);
+    setStepErrors([{}, {}, {}, {}]);
+    setSubmitError(null);
+  }, [issuerAddress]);
 
   function patch(delta: Partial<WizardState>) {
     setState((prev) => ({ ...prev, ...delta }));
@@ -621,7 +693,7 @@ export function CredentialWizard({ issuerAddress, seed }: { issuerAddress: strin
         message: `Credential #${credentialId} issued and quorum slice created.`,
         explorerUrl: `https://stellar.expert/explorer/testnet/tx/${credentialId.toString()}`,
       });
-      sessionStorage.removeItem(STORAGE_KEY);
+      clearDraft();
       navigate(`/verify?credentialId=${credentialId.toString()}`);
     } catch (err: unknown) {
       removeToast(pendingId);
@@ -638,7 +710,7 @@ export function CredentialWizard({ issuerAddress, seed }: { issuerAddress: strin
     setStepErrors([{}, {}, {}, {}]);
     setStep(0);
     setSubmitError(null);
-    sessionStorage.removeItem(STORAGE_KEY);
+    clearDraft();
   }
 
   return (

@@ -6,8 +6,24 @@ extern crate std;
 /// Topic for admin-transfer events emitted by [`ZkVerifierContract::update_admin`].
 const TOPIC_ADMIN_TRANSFERRED: &str = "AdminTransferred";
 
-use soroban_sdk::{contract, contractimpl, contracttype, Address, Bytes, BytesN, Env, String, Vec};
+use soroban_sdk::{
+    contract, contracterror, contractimpl, contracttype, panic_with_error, Address, Bytes, BytesN,
+    Env, String, Vec,
+};
 use soroban_sdk::xdr::ToXdr;
+
+/// Typed contract errors surfaced to clients as `Error(Contract, #N)`.
+/// Codes are stable; never renumber a published variant.
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum ContractError {
+    /// Issue #2172: The operation is intentionally unavailable on-chain and must
+    /// be performed off-chain (encryption / compression of metadata).
+    NotImplemented = 1,
+    /// Issue #2173: The monotonic proof-request nonce counter reached `u64::MAX`.
+    NonceSpaceExhausted = 2,
+}
 
 mod plonk;
 mod groth16;
@@ -769,9 +785,10 @@ impl ZkVerifierContract {
             .instance()
             .get(&DataKey::ProofRequestNonceCounter)
             .unwrap_or(0u64);
-        let nonce = last
-            .checked_add(1)
-            .unwrap_or_else(|| panic!("proof request nonce space exhausted"));
+        let nonce = match last.checked_add(1) {
+            Some(n) => n,
+            None => panic_with_error!(env, ContractError::NonceSpaceExhausted),
+        };
         env.storage()
             .instance()
             .set(&DataKey::ProofRequestNonceCounter, &nonce);
@@ -1171,6 +1188,9 @@ impl ZkVerifierContract {
         assert!(!env.storage().instance().has(&DataKey::Admin), "already initialized");
         admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
+        // Issue #2170: the contract instance itself must not archive while the
+        // proof-hash registry (persistent) is in use.
+        env.storage().instance().extend_ttl(16_384, 524_288);
     }
 
     // ── Issue #1511: Governance — admin transfer ─────────────────────────────
@@ -1459,8 +1479,9 @@ impl ZkVerifierContract {
         _admin: Address,
         _credential_id: u64,
         _claim_type: ClaimType,
-    ) {
-        panic!("encrypt_metadata is not implemented: encryption must be performed off-chain before storing metadata. See issue #1416.");
+    ) -> Result<(), ContractError> {
+        // Issue #2172: typed error instead of aborting the invocation.
+        Err(ContractError::NotImplemented)
     }
 
     /// Decrypt metadata stub — not implemented (Issue #1416).
@@ -1474,8 +1495,9 @@ impl ZkVerifierContract {
         _admin: Address,
         _credential_id: u64,
         _claim_type: ClaimType,
-    ) -> ProofMetadata {
-        panic!("decrypt_metadata is not implemented: decryption must be performed off-chain. See issue #1416.");
+    ) -> Result<ProofMetadata, ContractError> {
+        // Issue #2172: typed error instead of aborting the invocation.
+        Err(ContractError::NotImplemented)
     }
 
     // ===== Issue #382: Metadata Compression =====
@@ -1499,8 +1521,9 @@ impl ZkVerifierContract {
         _admin: Address,
         _credential_id: u64,
         _claim_type: ClaimType,
-    ) {
-        panic!("compress_metadata is not implemented: compression must be performed off-chain before storing metadata. See issue #1417.");
+    ) -> Result<(), ContractError> {
+        // Issue #2172: typed error instead of aborting the invocation.
+        Err(ContractError::NotImplemented)
     }
 
     /// Decompress metadata stub — not implemented (Issue #1417).
@@ -1513,8 +1536,9 @@ impl ZkVerifierContract {
         _admin: Address,
         _credential_id: u64,
         _claim_type: ClaimType,
-    ) -> ProofMetadata {
-        panic!("decompress_metadata is not implemented: decompression must be performed off-chain. See issue #1417.");
+    ) -> Result<ProofMetadata, ContractError> {
+        // Issue #2172: typed error instead of aborting the invocation.
+        Err(ContractError::NotImplemented)
     }
 
     // ===== Issue #383: Proof Revocation =====
@@ -2431,6 +2455,18 @@ fn require_registrar_or_admin(env: &Env, caller: &Address) {
     assert!(is_admin || is_registrar, "unauthorized");
 }
 
+/// Issue #2170: extend the TTL of a persistent proof-hash registry key.
+///
+/// Persistent registry keys are `ProofHashCount` and `ProofHashAt(index)`. Each
+/// is extended on write and on read, so a registered hash cannot expire while its
+/// revocation status is still live. Threshold and target match the instance TTL
+/// policy used elsewhere in this contract (16_384 / 524_288 ledgers).
+fn extend_registry_key(env: &Env, key: &DataKey) {
+    env.storage()
+        .persistent()
+        .extend_ttl(key, 16_384, 524_288);
+}
+
 #[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
@@ -2760,6 +2796,7 @@ impl ZkVerifierContract {
         // Record as not-yet-revoked
         env.storage().instance()
             .set(&DataKey::ProofRevocationStatus(proof_hash.clone()), &false);
+        env.storage().instance().extend_ttl(16_384, 524_288);
 
         // Append to the registry: one persistent entry per index.
         let count: u32 = env.storage().persistent()
@@ -2767,32 +2804,39 @@ impl ZkVerifierContract {
             .unwrap_or(0);
         let index_key = DataKey::ProofHashAt(count);
         env.storage().persistent().set(&index_key, &proof_hash);
-        env.storage().persistent().extend_ttl(&index_key, 16_384, 524_288);
+        extend_registry_key(&env, &index_key);
         env.storage().persistent().set(&DataKey::ProofHashCount, &(count + 1));
-        env.storage().persistent()
-            .extend_ttl(&DataKey::ProofHashCount, 16_384, 524_288);
+        extend_registry_key(&env, &DataKey::ProofHashCount);
     }
 
     /// Number of proof hashes in the registry.
     pub fn get_proof_hash_count(env: Env) -> u32 {
-        env.storage().persistent()
-            .get(&DataKey::ProofHashCount)
-            .unwrap_or(0)
+        match env.storage().persistent().get::<_, u32>(&DataKey::ProofHashCount) {
+            Some(count) => {
+                extend_registry_key(&env, &DataKey::ProofHashCount);
+                count
+            }
+            None => 0,
+        }
     }
 
     /// Return up to `limit` registered proof hashes starting at `offset`,
     /// in registration order. `limit` is capped at `MAX_PROOF_HASH_PAGE`.
     pub fn get_proof_hash_registry(env: Env, offset: u32, limit: u32) -> Vec<BytesN<32>> {
-        let count: u32 = env.storage().persistent()
-            .get(&DataKey::ProofHashCount)
-            .unwrap_or(0);
+        let count: u32 = match env.storage().persistent().get::<_, u32>(&DataKey::ProofHashCount) {
+            Some(count) => {
+                extend_registry_key(&env, &DataKey::ProofHashCount);
+                count
+            }
+            None => 0,
+        };
         let end = offset.saturating_add(limit.min(MAX_PROOF_HASH_PAGE)).min(count);
 
         let mut page = Vec::new(&env);
         for index in offset..end {
-            if let Some(hash) = env.storage().persistent()
-                .get::<_, BytesN<32>>(&DataKey::ProofHashAt(index))
-            {
+            let key = DataKey::ProofHashAt(index);
+            if let Some(hash) = env.storage().persistent().get::<_, BytesN<32>>(&key) {
+                extend_registry_key(&env, &key);
                 page.push_back(hash);
             }
         }
@@ -6267,123 +6311,263 @@ mod tests_governance_1511 {
     }
 }
 
-// ===== Test-only verifiers =====
-// Heuristic verifiers that do not perform real pairing checks. They are compiled only
-// for tests and the `testutils` feature, so they never ship in a production build.
-// Kept in their own impl block because `#[contractimpl]` does not honour `cfg` on
-// individual functions.
-#[cfg(any(test, feature = "testutils"))]
-#[contractimpl]
-impl ZkVerifierContract {
-    /// Verify a ZK proof with caching and TTL support.
-    ///
-    /// This function first checks if the proof has been verified before by 
-    /// looking up the cache. If found and not expired, it returns the cached result.
-    /// Otherwise, it verifies the proof and caches the result with the specified TTL.
-    /// 
-    /// Cache keys are derived from: (credential_id, claim_type, proof_hash).
-    /// Cache entries expire after `ttl` ledgers.
-    ///
-    /// **Test-only**: like [`groth16_verify`], this verifies via the
-    /// structural/hash-binding heuristic, not real BLS12-381 pairing checks.
-    #[cfg(any(test, feature = "testutils"))]
-    pub fn verify_proof_cached(
-        env: Env,
-        admin: Address,
-        credential_id: u64,
-        claim_type: ClaimType,
-        proof: Bytes,
-        ttl: u32,
-    ) -> bool {
-        // Admin gate
-        admin.require_auth();
-        let stored_admin: Address = env.storage().instance()
-            .get(&DataKey::Admin)
-            .expect("not initialized");
-        assert!(stored_admin == admin, "unauthorized");
+#[cfg(test)]
+mod tests_typed_errors_2172_2173 {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
 
-        // Generate cache key from proof bytes, credential_id, and claim_type
-        let cache_key = Self::proof_cache_key(&env, &credential_id, &claim_type, &proof);
-
-        // Check cache first
-        if let Some(entry) = env.storage().temporary().get::<_, CacheEntry>(&cache_key) {
-            // Check if cache entry has expired
-            let current_ledger = env.ledger().sequence();
-            if current_ledger <= entry.cached_at_ledger + entry.ttl {
-                // Cache hit: increment hit counter
-                let hits: u32 = env.storage().instance().get(&DataKey::CacheHits).unwrap_or(0);
-                env.storage().instance().set(&DataKey::CacheHits, &(hits + 1));
-                return entry.result;
-            }
-        }
-
-        // Not in cache or expired, perform Groth16 verification
-        // Cache miss: increment miss counter
-        let misses: u32 = env.storage().instance().get(&DataKey::CacheMisses).unwrap_or(0);
-        env.storage().instance().set(&DataKey::CacheMisses, &(misses + 1));
-        let vk_hash: BytesN<32> = env.storage().instance()
-            .get(&DataKey::VerifyingKeyHash)
-            .expect("verifying key not set");
-        let result = groth16_verify(&env, &vk_hash, &proof);
-
-        // Cache the result with TTL
-        let entry = CacheEntry {
-            result,
-            cached_at_ledger: env.ledger().sequence(),
-            ttl,
-        };
-        env.storage().temporary().set(&cache_key, &entry);
-
-        result
+    fn setup() -> (Env, ZkVerifierContractClient<'static>, Address) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, ZkVerifierContract);
+        let client = ZkVerifierContractClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+        (env, client, admin)
     }
 
-    /// Verify a ZK proof for a claim with caching.
-    ///
-    /// This function first checks if the proof has been verified before by 
-    /// looking up the cache. If found, it returns the cached result immediately.
-    /// Otherwise, it verifies the proof and caches the result for future calls.
-    /// 
-    /// Cache keys are derived from: (credential_id, claim_type, proof_hash).
-    /// Cache entries are stored indefinitely until explicitly cleared.
-    ///
-    /// **Test-only**: wraps [`Self::verify_proof_cached`], which uses the
-    /// structural/hash-binding heuristic, not real BLS12-381 pairing checks.
-    #[cfg(any(test, feature = "testutils"))]
-    pub fn verify_claim_with_cache(
-        env: Env,
-        admin: Address,
-        quorum_proof_id: Address,
-        credential_id: u64,
-        claim_type: ClaimType,
-        proof: Bytes,
-    ) -> bool {
-        // Use default TTL of 1000 ledgers (approximately 1 day)
-        Self::verify_proof_cached(env, admin, credential_id, claim_type, proof, 1000)
+    // Issue #2172: each metadata stub returns a typed error instead of aborting.
+    #[test]
+    fn test_encrypt_metadata_returns_not_implemented() {
+        let (_env, client, admin) = setup();
+        assert!(matches!(
+            client.try_encrypt_metadata(&admin, &1u64, &ClaimType::HasDegree),
+            Err(Ok(ContractError::NotImplemented))
+        ));
     }
 
-    /// Verify a Groth16 ZK proof anonymously using a holder commitment.
-    /// The holder_commitment binds the proof to a specific holder without
-    /// revealing their address on-chain.
-    ///
-    /// **Test-only**: like [`groth16_verify`], this verifies via the
-    /// structural/hash-binding heuristic, not real BLS12-381 pairing checks.
-    #[cfg(any(test, feature = "testutils"))]
-    pub fn verify_claim_anonymous(
-        env: Env,
-        _credential_id: u64,
-        _claim_type: ClaimType,
-        holder_commitment: Bytes,
-        proof: Bytes,
-    ) -> bool {
-        if holder_commitment.is_empty() {
-            return false;
-        }
-        let vk_hash: BytesN<32> = match env.storage().instance()
-            .get(&DataKey::VerifyingKeyHash)
-        {
-            Some(h) => h,
-            None => return false,
-        };
-        groth16_verify(&env, &vk_hash, &proof)
+    #[test]
+    fn test_decrypt_metadata_returns_not_implemented() {
+        let (_env, client, admin) = setup();
+        assert!(matches!(
+            client.try_decrypt_metadata(&admin, &1u64, &ClaimType::HasDegree),
+            Err(Ok(ContractError::NotImplemented))
+        ));
+    }
+
+    #[test]
+    fn test_compress_metadata_returns_not_implemented() {
+        let (_env, client, admin) = setup();
+        assert!(matches!(
+            client.try_compress_metadata(&admin, &1u64, &ClaimType::HasDegree),
+            Err(Ok(ContractError::NotImplemented))
+        ));
+    }
+
+    #[test]
+    fn test_decompress_metadata_returns_not_implemented() {
+        let (_env, client, admin) = setup();
+        assert!(matches!(
+            client.try_decompress_metadata(&admin, &1u64, &ClaimType::HasDegree),
+            Err(Ok(ContractError::NotImplemented))
+        ));
+    }
+
+    // Issue #2173: nonce exhaustion returns a typed error code instead of a raw panic.
+    #[test]
+    fn test_nonce_exhaustion_returns_typed_error() {
+        let (env, client, _admin) = setup();
+        let contract_id = client.address.clone();
+        env.as_contract(&contract_id, || {
+            env.storage()
+                .instance()
+                .set(&DataKey::ProofRequestNonceCounter, &u64::MAX);
+        });
+        let expected = soroban_sdk::Error::from_contract_error(
+            ContractError::NonceSpaceExhausted as u32,
+        );
+        let res = client.try_generate_proof_request(&1u64, &ClaimType::HasDegree);
+        assert!(matches!(res, Err(Ok(e)) if e == expected));
+    }
+}
+
+/// Issue #2177: negative (unauthorized-caller) tests for the verification-key,
+/// SRS and circuit registration entry points. Each call uses valid fixture
+/// arguments, so the admin gate is the only check that can reject it.
+#[cfg(test)]
+mod tests_issue_2177 {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::{Bytes, BytesN, Env};
+    use crate::groth16_test_prover;
+    use crate::plonk_test_prover;
+
+    fn setup(env: &Env) -> (ZkVerifierContractClient, Address) {
+        let contract_id = env.register_contract(None, ZkVerifierContract);
+        let client = ZkVerifierContractClient::new(env, &contract_id);
+        let admin = Address::generate(env);
+        client.initialize(&admin);
+        let vk_hash = BytesN::from_array(env, &[1u8; 32]);
+        client.set_verifying_key(&admin, &vk_hash);
+        (client, admin)
+    }
+
+    #[test]
+    #[should_panic(expected = "unauthorized")]
+    fn test_set_plonk_srs_non_admin_rejected() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (client, _admin) = setup(&env);
+        let fixture = plonk_test_prover::generate_valid_proof(&env, 0, 1, 7, 3, 4, 5, 6);
+        let attacker = Address::generate(&env);
+        client.set_plonk_srs(&attacker, &fixture.srs_tau_g2);
+    }
+
+    #[test]
+    #[should_panic(expected = "unauthorized")]
+    fn test_rotate_plonk_srs_non_admin_rejected() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (client, admin) = setup(&env);
+        let fixture = plonk_test_prover::generate_valid_proof(&env, 0, 1, 7, 3, 4, 5, 6);
+        client.set_plonk_srs(&admin, &fixture.srs_tau_g2);
+        let attacker = Address::generate(&env);
+        client.rotate_plonk_srs(&attacker, &fixture.srs_tau_g2);
+    }
+
+    #[test]
+    #[should_panic(expected = "unauthorized")]
+    fn test_set_plonk_verifying_key_non_admin_rejected() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (client, _admin) = setup(&env);
+        let fixture = plonk_test_prover::generate_valid_proof(&env, 0, 1, 7, 3, 4, 5, 6);
+        let attacker = Address::generate(&env);
+        client.set_plonk_verifying_key(&attacker, &fixture.vk_hash, &fixture.vk);
+    }
+
+    #[test]
+    #[should_panic(expected = "unauthorized")]
+    fn test_rotate_plonk_verifying_key_non_admin_rejected() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (client, admin) = setup(&env);
+        let fixture = plonk_test_prover::generate_valid_proof(&env, 0, 1, 7, 3, 4, 5, 6);
+        client.set_plonk_srs(&admin, &fixture.srs_tau_g2);
+        client.set_plonk_verifying_key(&admin, &fixture.vk_hash, &fixture.vk);
+        let attacker = Address::generate(&env);
+        client.rotate_plonk_verifying_key(&attacker, &fixture.vk_hash, &fixture.vk);
+    }
+
+    #[test]
+    #[should_panic(expected = "unauthorized")]
+    fn test_set_groth16_verifying_key_non_admin_rejected() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (client, _admin) = setup(&env);
+        let vk = groth16_test_prover::generate_valid_proof(&env, 1, 1);
+        let attacker = Address::generate(&env);
+        client.set_groth16_verifying_key(&attacker, &vk.vk_hash, &vk.vk);
+    }
+
+    #[test]
+    #[should_panic(expected = "unauthorized")]
+    fn test_rotate_groth16_verifying_key_non_admin_rejected() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (client, admin) = setup(&env);
+        let vk = groth16_test_prover::generate_valid_proof(&env, 1, 1);
+        client.set_groth16_verifying_key(&admin, &vk.vk_hash, &vk.vk);
+        let attacker = Address::generate(&env);
+        client.rotate_groth16_verifying_key(&attacker, &vk.vk_hash, &vk.vk);
+    }
+
+    #[test]
+    #[should_panic(expected = "unauthorized")]
+    fn test_register_constraint_system_non_admin_rejected() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (client, _admin) = setup(&env);
+        let attacker = Address::generate(&env);
+        let descriptor_hash = BytesN::from_array(&env, &[9u8; 32]);
+        client.register_constraint_system(&attacker, &descriptor_hash);
+    }
+
+    #[test]
+    #[should_panic(expected = "unauthorized")]
+    fn test_set_circuit_parameters_non_admin_rejected() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (client, _admin) = setup(&env);
+        let attacker = Address::generate(&env);
+        client.set_circuit_parameters(&attacker, &1_000u32, &Bytes::from_slice(&env, b"bls12-381"), &128u32);
+    }
+
+    #[test]
+    #[should_panic(expected = "unauthorized")]
+    fn test_set_schnorr_public_key_non_admin_rejected() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (client, _admin) = setup(&env);
+        let attacker = Address::generate(&env);
+        client.set_schnorr_public_key(&attacker, &BytesN::from_array(&env, &[7u8; 32]));
+    }
+
+    /// Positive control: the admin can perform the same registration, so the
+    /// rejections above come from the gate and not from a broken fixture.
+    #[test]
+    fn test_admin_can_register_circuit_parameters_and_constraint_system() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, admin) = setup(&env);
+        client.set_circuit_parameters(&admin, &1_000u32, &Bytes::from_slice(&env, b"bls12-381"), &128u32);
+        let id = client.register_constraint_system(&admin, &BytesN::from_array(&env, &[9u8; 32]));
+        assert!(id > 0);
+    }
+}
+
+/// Issue #2170: persistent proof-hash registry keys must survive a ledger advance
+/// past the default persistent TTL. Each test covers one persistent key family.
+#[cfg(test)]
+mod tests_issue_2170 {
+    use super::*;
+    use soroban_sdk::testutils::{Address as _, Ledger as _};
+    use soroban_sdk::{Address, BytesN, Env};
+
+    fn setup(env: &Env) -> (ZkVerifierContractClient<'_>, Address) {
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, ZkVerifierContract);
+        let admin = Address::generate(env);
+        let client = ZkVerifierContractClient::new(env, &contract_id);
+        client.initialize(&admin);
+        (client, admin)
+    }
+
+    /// Advance the ledger past the default persistent TTL of the test env.
+    fn advance_past_default_ttl(env: &Env) {
+        let default_ttl = env.ledger().get().min_persistent_entry_ttl;
+        env.ledger()
+            .with_mut(|li| li.sequence_number += default_ttl + 1);
+    }
+
+    /// Key family `ProofHashCount`.
+    #[test]
+    fn registry_count_survives_ledger_advance() {
+        let env = Env::default();
+        let (client, admin) = setup(&env);
+        client.register_proof_hash(&admin, &BytesN::from_array(&env, &[0x41u8; 32]));
+        client.register_proof_hash(&admin, &BytesN::from_array(&env, &[0x42u8; 32]));
+
+        advance_past_default_ttl(&env);
+
+        assert_eq!(client.get_proof_hash_count(), 2);
+    }
+
+    /// Key family `ProofHashAt(index)`.
+    #[test]
+    fn registry_entries_survive_ledger_advance() {
+        let env = Env::default();
+        let (client, admin) = setup(&env);
+        let first = BytesN::from_array(&env, &[0x43u8; 32]);
+        let second = BytesN::from_array(&env, &[0x44u8; 32]);
+        client.register_proof_hash(&admin, &first);
+        client.register_proof_hash(&admin, &second);
+
+        advance_past_default_ttl(&env);
+
+        let page = client.get_proof_hash_registry(&0u32, &10u32);
+        assert_eq!(page.len(), 2);
+        assert_eq!(page.get(0).unwrap(), first);
+        assert_eq!(page.get(1).unwrap(), second);
     }
 }

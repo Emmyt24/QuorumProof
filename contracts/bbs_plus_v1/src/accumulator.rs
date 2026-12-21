@@ -139,40 +139,98 @@ impl Witness {
 /// A zero-knowledge proof of "I hold a witness minted by this accumulator
 /// manager for some handle" -- without revealing which handle. This is
 /// exactly a BBS+ presentation proof over zero messages.
-pub struct NonRevocationProof(PresentationProof);
+///
+/// The proof carries the epoch the witness was issued in. That epoch is
+/// (a) checked against the verifier's current epoch via [`is_witness_stale`]
+/// inside [`NonRevocationProof::verify`], so a stale witness of a revoked
+/// holder is rejected by the verifier itself, and (b) bound into the
+/// Fiat-Shamir transcript, so a holder cannot relabel an old proof with a
+/// fresher epoch number -- the relabelled proof fails the presentation check.
+pub struct NonRevocationProof {
+    witness_epoch: u64,
+    proof: PresentationProof,
+}
 
 impl NonRevocationProof {
+    /// Domain-separates the witness epoch into the presentation transcript.
+    fn bound_context(witness_epoch: u64, presentation_context: &[u8]) -> Vec<u8> {
+        let mut ctx = Vec::with_capacity(8 + presentation_context.len());
+        ctx.extend_from_slice(&witness_epoch.to_be_bytes());
+        ctx.extend_from_slice(presentation_context);
+        ctx
+    }
+
+    /// Create a non-revocation proof from `witness`, which must have been
+    /// issued during `witness_epoch` (see [`AccumulatorEpoch::epoch`]).
     #[cfg(feature = "std")]
     pub fn create<R: rand::RngCore>(
         rng: &mut R,
         witness: &Witness,
+        witness_epoch: u64,
         vk: &VerifyingKey,
         presentation_context: &[u8],
     ) -> BbsResult<Self> {
+        let ctx = Self::bound_context(witness_epoch, presentation_context);
         let proof = BbsPresentation::create_presentation(
             rng,
             &witness.sig,
             vk,
             &[],
             &[],
-            presentation_context,
+            &ctx,
         )?;
-        Ok(NonRevocationProof(proof))
+        Ok(NonRevocationProof {
+            witness_epoch,
+            proof,
+        })
     }
 
-    pub fn verify(&self, vk: &VerifyingKey, presentation_context: &[u8]) -> BbsResult<bool> {
+    /// The epoch the proven witness was issued in.
+    pub fn witness_epoch(&self) -> u64 {
+        self.witness_epoch
+    }
+
+    /// Verify the proof against the manager's key, the verifier's own
+    /// `presentation_context`, and the verifier's `current_epoch`.
+    ///
+    /// Returns `Ok(false)` if the witness is stale (see [`is_witness_stale`]),
+    /// which is how a revoked holder's previous-epoch witness is rejected even
+    /// though it still verifies cryptographically.
+    pub fn verify(
+        &self,
+        vk: &VerifyingKey,
+        presentation_context: &[u8],
+        current_epoch: u64,
+    ) -> BbsResult<bool> {
         if vk.message_generators.len() != 0 {
             return Err(BbsError::InvalidMessageCount);
         }
-        BbsPresentation::verify_presentation(vk, &self.0, presentation_context)
+        if is_witness_stale(self.witness_epoch, current_epoch) {
+            return Ok(false);
+        }
+        let ctx = Self::bound_context(self.witness_epoch, presentation_context);
+        BbsPresentation::verify_presentation(vk, &self.proof, &ctx)
     }
 
+    /// Wire format: 8-byte big-endian witness epoch, followed by the
+    /// presentation proof bytes.
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.0.to_bytes()
+        let mut out = Vec::new();
+        out.extend_from_slice(&self.witness_epoch.to_be_bytes());
+        out.extend_from_slice(&self.proof.to_bytes());
+        out
     }
 
     pub fn from_bytes(bytes: &[u8]) -> BbsResult<Self> {
-        Ok(NonRevocationProof(PresentationProof::from_bytes(bytes)?))
+        if bytes.len() < 8 {
+            return Err(BbsError::DeserializationError);
+        }
+        let mut epoch_bytes = [0u8; 8];
+        epoch_bytes.copy_from_slice(&bytes[..8]);
+        Ok(NonRevocationProof {
+            witness_epoch: u64::from_be_bytes(epoch_bytes),
+            proof: PresentationProof::from_bytes(&bytes[8..])?,
+        })
     }
 }
 
@@ -289,8 +347,8 @@ mod tests {
         let handle = Fr::from_u64(777);
         let witness = key.issue_witness(&handle).unwrap();
 
-        let proof = NonRevocationProof::create(&mut r, &witness, &key.vk, b"session-1").unwrap();
-        assert!(proof.verify(&key.vk, b"session-1").unwrap());
+        let proof = NonRevocationProof::create(&mut r, &witness, 1, &key.vk, b"session-1").unwrap();
+        assert!(proof.verify(&key.vk, b"session-1", 1).unwrap());
     }
 
     #[test]
@@ -300,8 +358,8 @@ mod tests {
         let handle = Fr::from_u64(777);
         let witness = key.issue_witness(&handle).unwrap();
 
-        let proof = NonRevocationProof::create(&mut r, &witness, &key.vk, b"session-1").unwrap();
-        assert!(!proof.verify(&key.vk, b"session-2").unwrap());
+        let proof = NonRevocationProof::create(&mut r, &witness, 1, &key.vk, b"session-1").unwrap();
+        assert!(!proof.verify(&key.vk, b"session-2", 1).unwrap());
     }
 
     #[test]
@@ -314,8 +372,8 @@ mod tests {
         let handle = Fr::from_u64(777);
         let witness = key.issue_witness(&handle).unwrap();
 
-        let proof1 = NonRevocationProof::create(&mut r, &witness, &key.vk, b"ctx-a").unwrap();
-        let proof2 = NonRevocationProof::create(&mut r, &witness, &key.vk, b"ctx-b").unwrap();
+        let proof1 = NonRevocationProof::create(&mut r, &witness, 1, &key.vk, b"ctx-a").unwrap();
+        let proof2 = NonRevocationProof::create(&mut r, &witness, 1, &key.vk, b"ctx-b").unwrap();
         assert_ne!(proof1.to_bytes(), proof2.to_bytes());
     }
 
@@ -394,6 +452,52 @@ mod tests {
 
         // Revoked h1 must not have received a new witness
         assert!(!witnesses.contains_key(&h1.to_bytes()), "Revoked h1 must not have a witness");
+    }
+
+    #[test]
+    fn test_verifier_rejects_previous_epoch_witness_of_revoked_handle() {
+        let mut r = rng();
+        let key = AccumulatorKey::generate(&mut r, b"acc-ctx").unwrap();
+        let mut epoch = AccumulatorEpoch::new(1);
+        let alice = Fr::from_u64(1001);
+        let bob = Fr::from_u64(1002);
+        epoch.add_active(alice);
+        epoch.add_active(bob);
+
+        // Epoch 1: Alice holds a live witness and produces a non-revocation proof.
+        let witnesses_e1 = epoch.reissue_all(&key).unwrap();
+        let alice_e1 = witnesses_e1.get(&alice.to_bytes()).unwrap();
+        let old_proof =
+            NonRevocationProof::create(&mut r, alice_e1, epoch.epoch, &key.vk, b"ctx").unwrap();
+        assert_eq!(old_proof.witness_epoch(), 1);
+        assert!(old_proof.verify(&key.vk, b"ctx", 1).unwrap());
+
+        // Alice is revoked; the manager advances to epoch 4 without her.
+        epoch.revoke(&alice);
+        epoch.epoch = 4;
+        let witnesses_e4 = epoch.reissue_all(&key).unwrap();
+        assert!(!witnesses_e4.contains_key(&alice.to_bytes()));
+
+        // Her epoch-1 witness still verifies as a signature...
+        assert!(alice_e1.verify(&key.vk, &alice).unwrap());
+        // ...but the verifier at epoch 4 must reject it (age 3 > MAX_WITNESS_EPOCH_AGE).
+        assert!(!old_proof.verify(&key.vk, b"ctx", 4).unwrap());
+        // Within the staleness bound (age 2) the same proof is still accepted.
+        assert!(old_proof.verify(&key.vk, b"ctx", 3).unwrap());
+
+        // Relabelling the old proof with a fresher epoch must not help: the epoch
+        // is bound into the transcript, so the presentation check fails.
+        let mut relabelled_bytes = old_proof.to_bytes();
+        relabelled_bytes[..8].copy_from_slice(&3u64.to_be_bytes());
+        let relabelled = NonRevocationProof::from_bytes(&relabelled_bytes).unwrap();
+        assert_eq!(relabelled.witness_epoch(), 3);
+        assert!(!relabelled.verify(&key.vk, b"ctx", 3).unwrap());
+
+        // Serialization round-trip preserves the epoch and the proof.
+        let decoded = NonRevocationProof::from_bytes(&old_proof.to_bytes()).unwrap();
+        assert_eq!(decoded.witness_epoch(), 1);
+        assert!(decoded.verify(&key.vk, b"ctx", 1).unwrap());
+        assert!(NonRevocationProof::from_bytes(&[0u8; 4]).is_err());
     }
 
     #[test]

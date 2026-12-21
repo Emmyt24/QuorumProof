@@ -249,18 +249,14 @@ let meta = client.get_proof_metadata(&credential_id, &claim_type);
 
 ## Metadata Encryption & Compression
 
+These on-chain functions are not implemented. Each returns `ContractError::NotImplemented` (`Error(Contract, #1)`) instead of aborting. Perform encryption and compression off-chain and store the result with `store_proof_metadata`.
+
 ```rust
-// Encrypt metadata
-client.encrypt_metadata(&admin, &credential_id, &claim_type);
-
-// Decrypt metadata
-client.decrypt_metadata(&admin, &credential_id, &claim_type);
-
-// Compress metadata
-client.compress_metadata(&admin, &credential_id, &claim_type);
-
-// Decompress metadata
-client.decompress_metadata(&admin, &credential_id, &claim_type);
+// Each call returns Err(ContractError::NotImplemented)
+let r = client.try_encrypt_metadata(&admin, &credential_id, &claim_type);
+let r = client.try_decrypt_metadata(&admin, &credential_id, &claim_type);
+let r = client.try_compress_metadata(&admin, &credential_id, &claim_type);
+let r = client.try_decompress_metadata(&admin, &credential_id, &claim_type);
 ```
 
 ## Circuit Parameters

@@ -7,6 +7,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "lint": "eslint src --ext ts,tsx --report-unused-disable-directives",
+    "lint:no-contract-js": "node scripts/check-no-contract-js.mjs",
     "type-check": "tsc --noEmit",
     "test": "vitest --run",
     "test:coverage": "vitest --run --coverage"
@@ -31,6 +32,7 @@
     "@vitest/coverage-v8": "^1.6.1",
     "eslint": "^8.53.0",
     "eslint-plugin-react-hooks": "^4.6.0",
+    "eslint-plugin-react-refresh": "^0.4.26",
     "jsdom": "^25.0.1",
     "typescript": "^5.3.3",
     "vite": "^5.0.2",
