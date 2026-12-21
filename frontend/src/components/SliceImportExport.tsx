@@ -7,6 +7,9 @@ import type { ChangeEvent } from 'react';
 import { exportSliceAsJson, importSliceFromJson } from '../lib/sliceBuilderUtils';
 import type { SliceDraft } from '../lib/sliceBuilderUtils';
 
+/** Largest slice file accepted for import. Real slice exports are a few KB. */
+export const MAX_IMPORT_BYTES = 1024 * 1024;
+
 interface SliceImportExportProps {
   /** Current slice state to export (null when no attestors added yet). */
   slice: SliceDraft | null;
@@ -29,6 +32,11 @@ export function SliceImportExport({ slice, onImport }: SliceImportExportProps) {
     if (!file) return;
     setImportError('');
     setImportSuccess(false);
+    if (file.size > MAX_IMPORT_BYTES) {
+      setImportError('File is too large. Slice files must be under 1 MB.');
+      if (fileRef.current) fileRef.current.value = '';
+      return;
+    }
     try {
       const text = await file.text();
       const draft = importSliceFromJson(text);

@@ -15,13 +15,15 @@ interface Props {
   minReputationFilter?: number;
 }
 
-function scoreLabel(score: number): string {
+function scoreLabel(score: number | null): string {
+  if (score === null) return 'Unrated';
   if (score >= 80) return 'High';
   if (score >= 50) return 'Medium';
   return 'Low';
 }
 
-function scoreColor(score: number): string {
+function scoreColor(score: number | null): string {
+  if (score === null) return 'var(--text-muted, #94a3b8)';
   if (score >= 80) return 'var(--green, #10b981)';
   if (score >= 50) return 'var(--yellow, #f59e0b)';
   return 'var(--red, #ef4444)';
@@ -39,12 +41,20 @@ function deriveScore(address: string): number {
 export function AttestorReputationDisplay({ attestors, reputationData = {}, minReputationFilter = 0 }: Props) {
   const [filter, setFilter] = useState(minReputationFilter);
 
-  const entries: AttestorReputation[] = useMemo(() =>
+  // score is null when reputation data exists for an address but carries no usable score.
+  // Addresses with no reputation data at all fall back to a derived score.
+  const entries: Array<Omit<AttestorReputation, 'score'> & { score: number | null }> = useMemo(() =>
     attestors.map((address) => {
       const data = reputationData[address];
+      let score: number | null;
+      if (data === undefined) {
+        score = deriveScore(address);
+      } else {
+        score = typeof data.score === 'number' && Number.isFinite(data.score) ? data.score : null;
+      }
       return {
         address,
-        score: data?.score ?? deriveScore(address),
+        score,
         attestationCount: data?.attestationCount ?? 0,
         lastAttestedAt: data?.lastAttestedAt,
       };
@@ -52,8 +62,12 @@ export function AttestorReputationDisplay({ attestors, reputationData = {}, minR
     [attestors, reputationData]
   );
 
+  // Unrated attestors can't be compared against a threshold, so they only show when no filter is applied.
   const filtered = useMemo(
-    () => entries.filter((e) => e.score >= filter).sort((a, b) => b.score - a.score),
+    () =>
+      entries
+        .filter((e) => (e.score === null ? filter === 0 : e.score >= filter))
+        .sort((a, b) => (b.score ?? -1) - (a.score ?? -1)),
     [entries, filter]
   );
 
@@ -118,36 +132,38 @@ export function AttestorReputationDisplay({ attestors, reputationData = {}, minR
                 <div style={{ textAlign: 'right', minWidth: '80px' }}>
                   <div
                     style={{ fontSize: '13px', fontWeight: 600, color }}
-                    aria-label={`Reputation score ${entry.score}, ${label}`}
+                    aria-label={entry.score === null ? 'Reputation score unavailable' : `Reputation score ${entry.score}, ${label}`}
                   >
-                    ★ {entry.score}
+                    ★ {entry.score === null ? '—' : entry.score}
                   </div>
                   <div style={{ fontSize: '11px', color }}>
                     {label}
                   </div>
                   {/* Score bar */}
-                  <div
-                    role="progressbar"
-                    aria-valuenow={entry.score}
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    aria-label={`Reputation ${entry.score} out of 100`}
-                    style={{
-                      marginTop: '4px',
-                      height: '4px',
-                      background: 'var(--bg-surface)',
-                      borderRadius: '2px',
-                      overflow: 'hidden',
-                    }}
-                  >
-                    <div style={{
-                      height: '100%',
-                      width: `${entry.score}%`,
-                      background: color,
-                      borderRadius: '2px',
-                      transition: 'width 0.3s ease',
-                    }} />
-                  </div>
+                  {entry.score !== null && (
+                    <div
+                      role="progressbar"
+                      aria-valuenow={entry.score}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-label={`Reputation ${entry.score} out of 100`}
+                      style={{
+                        marginTop: '4px',
+                        height: '4px',
+                        background: 'var(--bg-surface)',
+                        borderRadius: '2px',
+                        overflow: 'hidden',
+                      }}
+                    >
+                      <div style={{
+                        height: '100%',
+                        width: `${entry.score}%`,
+                        background: color,
+                        borderRadius: '2px',
+                        transition: 'width 0.3s ease',
+                      }} />
+                    </div>
+                  )}
                 </div>
               </li>
             );
