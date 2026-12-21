@@ -1,5 +1,6 @@
 use soroban_sdk::{contracttype, Bytes, Env, String, Symbol, Vec};
 
+use crate::ContractError;
 use crate::{EXTENDED_TTL, STANDARD_TTL};
 
 /// State validation result
@@ -111,7 +112,11 @@ pub fn create_checkpoint(env: &Env, credential_count: u64, slice_count: u64, att
 }
 
 /// Store validation result in history
-pub fn log_validation(env: &Env, result: &ValidationResult) {
+///
+/// Returns `ContractError::InvalidInput` if the existing history is
+/// inconsistent (an index inside the retained window cannot be read) instead
+/// of aborting the invocation.
+pub fn log_validation(env: &Env, result: &ValidationResult) -> Result<(), ContractError> {
     let key = Symbol::new(env, STATE_VALIDATION_LOG_KEY);
     let mut log: Vec<ValidationResult> = env.storage()
         .persistent()
@@ -124,13 +129,15 @@ pub fn log_validation(env: &Env, result: &ValidationResult) {
     if log.len() > 100 {
         let mut trimmed = Vec::new(env);
         for i in (log.len() - 100)..log.len() {
-            trimmed.push_back(log.get(i as u32).unwrap());
+            let entry = log.get(i).ok_or(ContractError::InvalidInput)?;
+            trimmed.push_back(entry);
         }
         env.storage().persistent().set(&key, &trimmed);
     } else {
         env.storage().persistent().set(&key, &log);
     }
     extend_validation_ttl(env, &key);
+    Ok(())
 }
 
 /// Get validation history
@@ -250,7 +257,11 @@ pub fn alert_on_inconsistency(env: &Env, message: &str) {
 }
 
 /// Get state alerts in chronological (oldest-first) order from the ring buffer.
-pub fn get_state_alerts(env: &Env) -> Vec<String> {
+///
+/// Returns `ContractError::InvalidInput` if the ring buffer is inconsistent
+/// with its recorded `count`/`head` (an index cannot be read), rather than
+/// panicking.
+pub fn get_state_alerts(env: &Env) -> Result<Vec<String>, ContractError> {
     let key = Symbol::new(env, STATE_ALERTS_KEY);
     let log: StateAlertLog = env
         .storage()
@@ -269,53 +280,110 @@ pub fn get_state_alerts(env: &Env) -> Vec<String> {
     let mut out = Vec::new(env);
     let cap = log.buffer.len();
     if cap == 0 {
-        return out;
+        return Ok(out);
     }
     for i in 0..log.count {
         // Once full, `head` points at the oldest live entry and we wrap around
         // `cap` (= MAX_STATE_ALERTS). Before the buffer is full, `head` is 0
         // and `cap` equals `count`, so this simply reads 0..count in order.
         let idx = (log.head + i) % cap;
-        out.push_back(log.buffer.get(idx).unwrap());
+        let alert = log.buffer.get(idx).ok_or(ContractError::InvalidInput)?;
+        out.push_back(alert);
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_sdk::{Env, String};
+    use soroban_sdk::{contract, contractimpl, Address, Env, String};
+
+    /// Dummy contract: persistent/instance storage can only be touched from
+    /// inside a registered contract's context (`Env::as_contract`).
+    #[contract]
+    struct StateValidationTestContract;
+
+    #[contractimpl]
+    impl StateValidationTestContract {}
+
+    fn new_env() -> (Env, Address) {
+        let env = Env::default();
+        let id = env.register_contract(None, StateValidationTestContract);
+        (env, id)
+    }
 
     /// Issue #1947: the stored alert log must be capped at MAX_STATE_ALERTS no
     /// matter how many alerts are written, and it must retain the most recent
     /// alerts (dropping the oldest).
     #[test]
     fn test_state_alerts_are_capped() {
-        let env = Env::default();
+        let (env, id) = new_env();
+        env.as_contract(&id, || {
+            // Fill the ring buffer to capacity with "old" alerts.
+            for _ in 0..MAX_STATE_ALERTS {
+                alert_on_inconsistency(&env, "old");
+            }
+            let alerts = get_state_alerts(&env).unwrap();
+            assert_eq!(alerts.len(), MAX_STATE_ALERTS);
 
-        // Fill the ring buffer to capacity with "old" alerts.
-        for _ in 0..MAX_STATE_ALERTS {
-            alert_on_inconsistency(&env, "old");
-        }
-        let alerts = get_state_alerts(&env);
-        assert_eq!(alerts.len(), MAX_STATE_ALERTS);
+            // Overflow the cap: the 20 oldest "old" alerts are evicted and replaced
+            // by "new" alerts, so the total stays at the cap.
+            for _ in 0..20 {
+                alert_on_inconsistency(&env, "new");
+            }
+            let alerts = get_state_alerts(&env).unwrap();
+            assert_eq!(alerts.len(), MAX_STATE_ALERTS, "alert count must be capped");
 
-        // Overflow the cap: the 20 oldest "old" alerts are evicted and replaced
-        // by "new" alerts, so the total stays at the cap.
-        for _ in 0..20 {
-            alert_on_inconsistency(&env, "new");
-        }
-        let alerts = get_state_alerts(&env);
-        assert_eq!(alerts.len(), MAX_STATE_ALERTS, "alert count must be capped");
+            // Chronological order: the 30 surviving "old" alerts come first,
+            // followed by the 20 most recent "new" alerts.
+            for i in 0..30 {
+                assert_eq!(alerts.get(i).unwrap(), String::from_str(&env, "old"));
+            }
+            for i in 30..MAX_STATE_ALERTS {
+                assert_eq!(alerts.get(i).unwrap(), String::from_str(&env, "new"));
+            }
+        });
+    }
 
-        // Chronological order: the 30 surviving "old" alerts come first,
-        // followed by the 20 most recent "new" alerts.
-        for i in 0..30 {
-            assert_eq!(alerts.get(i).unwrap(), String::from_str(&env, "old"));
-        }
-        for i in 30..MAX_STATE_ALERTS {
-            assert_eq!(alerts.get(i).unwrap(), String::from_str(&env, "new"));
-        }
+    /// Issue #2178: `log_validation` trims history with checked access. Writing
+    /// exactly one entry past the 100-entry retention window must succeed and
+    /// keep the most recent 100 entries (the boundary index is read, not
+    /// unwrapped).
+    #[test]
+    fn test_log_validation_trims_at_boundary_without_panicking() {
+        let (env, id) = new_env();
+        env.as_contract(&id, || {
+            let make = |checked_at: u64| ValidationResult {
+                is_valid: true,
+                errors: Vec::new(&env),
+                warnings: Vec::new(&env),
+                checked_at,
+            };
+
+            for t in 0..101u64 {
+                assert_eq!(log_validation(&env, &make(t)), Ok(()));
+            }
+
+            let history = get_validation_history(&env);
+            assert_eq!(history.len(), 100);
+            assert_eq!(history.get(0).unwrap().checked_at, 1);
+            assert_eq!(history.get(99).unwrap().checked_at, 100);
+        });
+    }
+
+    /// Issue #2178: reading the alert ring buffer at its exact capacity boundary
+    /// (buffer full, head wrapped to 0) returns every entry in order.
+    #[test]
+    fn test_get_state_alerts_at_full_capacity_boundary() {
+        let (env, id) = new_env();
+        env.as_contract(&id, || {
+            for _ in 0..MAX_STATE_ALERTS {
+                alert_on_inconsistency(&env, "only");
+            }
+            let alerts = get_state_alerts(&env).unwrap();
+            assert_eq!(alerts.len(), MAX_STATE_ALERTS);
+            assert_eq!(alerts.get(MAX_STATE_ALERTS - 1).unwrap(), String::from_str(&env, "only"));
+        });
     }
 }
 

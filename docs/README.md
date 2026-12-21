@@ -202,6 +202,7 @@ Step-by-step, copy-pasteable procedures for standard operations (issue #1645).
 | [circuit-breaker-write-coverage.md](./circuit-breaker-write-coverage.md) | Admin circuit-breaker write coverage tracking and enforcement. |
 | [quorum-slice-guide.md](./quorum-slice-guide.md) | End-to-end guide: creating, managing, and querying quorum slices. |
 | [unwrap-audit.md](./unwrap-audit.md) | Audit log of unwrap/expect usage in contract source and remediation status (issue #1391). |
+| [require-auth-audit.md](./require-auth-audit.md) | Classification of public contract entry points by caller authorisation, with fixes and known build breakage (issues #2175–#2177). |
 
 ---
 

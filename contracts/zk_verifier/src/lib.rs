@@ -6290,6 +6290,138 @@ mod tests_governance_1511 {
     }
 }
 
+/// Issue #2177: negative (unauthorized-caller) tests for the verification-key,
+/// SRS and circuit registration entry points. Each call uses valid fixture
+/// arguments, so the admin gate is the only check that can reject it.
+#[cfg(test)]
+mod tests_issue_2177 {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::{Bytes, BytesN, Env};
+    use crate::groth16_test_prover;
+    use crate::plonk_test_prover;
+
+    fn setup(env: &Env) -> (ZkVerifierContractClient, Address) {
+        let contract_id = env.register_contract(None, ZkVerifierContract);
+        let client = ZkVerifierContractClient::new(env, &contract_id);
+        let admin = Address::generate(env);
+        client.initialize(&admin);
+        let vk_hash = BytesN::from_array(env, &[1u8; 32]);
+        client.set_verifying_key(&admin, &vk_hash);
+        (client, admin)
+    }
+
+    #[test]
+    #[should_panic(expected = "unauthorized")]
+    fn test_set_plonk_srs_non_admin_rejected() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (client, _admin) = setup(&env);
+        let fixture = plonk_test_prover::generate_valid_proof(&env, 0, 1, 7, 3, 4, 5, 6);
+        let attacker = Address::generate(&env);
+        client.set_plonk_srs(&attacker, &fixture.srs_tau_g2);
+    }
+
+    #[test]
+    #[should_panic(expected = "unauthorized")]
+    fn test_rotate_plonk_srs_non_admin_rejected() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (client, admin) = setup(&env);
+        let fixture = plonk_test_prover::generate_valid_proof(&env, 0, 1, 7, 3, 4, 5, 6);
+        client.set_plonk_srs(&admin, &fixture.srs_tau_g2);
+        let attacker = Address::generate(&env);
+        client.rotate_plonk_srs(&attacker, &fixture.srs_tau_g2);
+    }
+
+    #[test]
+    #[should_panic(expected = "unauthorized")]
+    fn test_set_plonk_verifying_key_non_admin_rejected() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (client, _admin) = setup(&env);
+        let fixture = plonk_test_prover::generate_valid_proof(&env, 0, 1, 7, 3, 4, 5, 6);
+        let attacker = Address::generate(&env);
+        client.set_plonk_verifying_key(&attacker, &fixture.vk_hash, &fixture.vk);
+    }
+
+    #[test]
+    #[should_panic(expected = "unauthorized")]
+    fn test_rotate_plonk_verifying_key_non_admin_rejected() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (client, admin) = setup(&env);
+        let fixture = plonk_test_prover::generate_valid_proof(&env, 0, 1, 7, 3, 4, 5, 6);
+        client.set_plonk_srs(&admin, &fixture.srs_tau_g2);
+        client.set_plonk_verifying_key(&admin, &fixture.vk_hash, &fixture.vk);
+        let attacker = Address::generate(&env);
+        client.rotate_plonk_verifying_key(&attacker, &fixture.vk_hash, &fixture.vk);
+    }
+
+    #[test]
+    #[should_panic(expected = "unauthorized")]
+    fn test_set_groth16_verifying_key_non_admin_rejected() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (client, _admin) = setup(&env);
+        let vk = groth16_test_prover::generate_valid_proof(&env, 1, 1);
+        let attacker = Address::generate(&env);
+        client.set_groth16_verifying_key(&attacker, &vk.vk_hash, &vk.vk);
+    }
+
+    #[test]
+    #[should_panic(expected = "unauthorized")]
+    fn test_rotate_groth16_verifying_key_non_admin_rejected() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (client, admin) = setup(&env);
+        let vk = groth16_test_prover::generate_valid_proof(&env, 1, 1);
+        client.set_groth16_verifying_key(&admin, &vk.vk_hash, &vk.vk);
+        let attacker = Address::generate(&env);
+        client.rotate_groth16_verifying_key(&attacker, &vk.vk_hash, &vk.vk);
+    }
+
+    #[test]
+    #[should_panic(expected = "unauthorized")]
+    fn test_register_constraint_system_non_admin_rejected() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (client, _admin) = setup(&env);
+        let attacker = Address::generate(&env);
+        let descriptor_hash = BytesN::from_array(&env, &[9u8; 32]);
+        client.register_constraint_system(&attacker, &descriptor_hash);
+    }
+
+    #[test]
+    #[should_panic(expected = "unauthorized")]
+    fn test_set_circuit_parameters_non_admin_rejected() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (client, _admin) = setup(&env);
+        let attacker = Address::generate(&env);
+        client.set_circuit_parameters(&attacker, &1_000u32, &Bytes::from_slice(&env, b"bls12-381"), &128u32);
+    }
+
+    #[test]
+    #[should_panic(expected = "unauthorized")]
+    fn test_set_schnorr_public_key_non_admin_rejected() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (client, _admin) = setup(&env);
+        let attacker = Address::generate(&env);
+        client.set_schnorr_public_key(&attacker, &BytesN::from_array(&env, &[7u8; 32]));
+    }
+
+    /// Positive control: the admin can perform the same registration, so the
+    /// rejections above come from the gate and not from a broken fixture.
+    #[test]
+    fn test_admin_can_register_circuit_parameters_and_constraint_system() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, admin) = setup(&env);
+        client.set_circuit_parameters(&admin, &1_000u32, &Bytes::from_slice(&env, b"bls12-381"), &128u32);
+        let id = client.register_constraint_system(&admin, &BytesN::from_array(&env, &[9u8; 32]));
+        assert!(id > 0);
 /// Issue #2170: persistent proof-hash registry keys must survive a ledger advance
 /// past the default persistent TTL. Each test covers one persistent key family.
 #[cfg(test)]
