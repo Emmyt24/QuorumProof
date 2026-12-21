@@ -1,12 +1,13 @@
 import { Router, Request, Response } from 'express';
-import type { simulateCall as SimulateCallType } from '../soroban.js';
+import type { simulateCall as SimulateCallType, ScValArg } from '../soroban.js';
 import { getUsageReport } from '../analytics.js';
 import { buildExpiryForecast, getExpiringWithin } from '../services/expiryAnalytics.js';
 import { dispatchNotification } from '../notifications.js';
 
 export type SorobanClient = {
   simulateCall: typeof SimulateCallType;
-  u64Val: (n: number | bigint) => any;
+  u64Val: (n: number | bigint) => ScValArg;
+  u32Val: (n: number) => ScValArg;
 };
 
 function serializeBigInt(value: unknown): unknown {
@@ -102,7 +103,7 @@ export function createReportsRouter(soroban: SorobanClient) {
    */
   router.get('/costs', async (req: Request, res: Response) => {
     // Operations to probe with minimal valid args (read-only, safe to simulate)
-    const operations: Array<{ name: string; args: ReturnType<typeof SimulateCallType>[] }> = [
+    const operations: Array<{ name: string; args: ScValArg[] }> = [
       { name: 'get_credential_count', args: [] },
       { name: 'get_slice_count', args: [] },
       { name: 'get_credential', args: [soroban.u64Val(1)] },
@@ -116,7 +117,7 @@ export function createReportsRouter(soroban: SorobanClient) {
           // simulateCall returns the native value; we need raw fee — re-simulate via server
           // Since we only have simulateCall abstraction, we record relative timing as a cost proxy
           const start = Date.now();
-          await soroban.simulateCall(name, args as any);
+          await soroban.simulateCall(name, args);
           const durationMs = Date.now() - start;
           return { operation: name, durationMs, status: 'ok' };
         } catch {
@@ -245,7 +246,7 @@ export function createReportsRouter(soroban: SorobanClient) {
     try {
       const raw = await soroban.simulateCall('get_entries', [
         soroban.u64Val(1),
-        { u32: limit } as unknown as ReturnType<typeof SimulateCallType>,
+        soroban.u32Val(limit),
       ]);
       const entries = (Array.isArray(raw) ? raw : []) as AuditEntry[];
       const serialized = serializeBigInt(entries) as AuditEntry[];
@@ -361,5 +362,5 @@ export function createReportsRouter(soroban: SorobanClient) {
   return router;
 }
 
-import { simulateCall, u64Val } from '../soroban.js';
-export default createReportsRouter({ simulateCall, u64Val: u64Val as SorobanClient['u64Val'] });
+import { simulateCall, u64Val, u32Val } from '../soroban.js';
+export default createReportsRouter({ simulateCall, u64Val, u32Val });
