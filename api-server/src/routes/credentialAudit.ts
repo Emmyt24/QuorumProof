@@ -1,5 +1,5 @@
 import { Router, Request, Response } from 'express';
-import { CredentialAuditTrail } from '../services/credentialAuditTrail.js';
+import { CredentialAuditTrail, InvalidDateRangeError } from '../services/credentialAuditTrail.js';
 
 /**
  * Credential Audit Routes
@@ -150,6 +150,12 @@ export function createAuditRouter() {
       });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
+      // Issue #2122: a stored change history with an unusable date range is a
+      // data problem for this credential, not a server failure.
+      if (err instanceof InvalidDateRangeError) {
+        res.status(422).json({ error: 'Audit history has an invalid date range', message });
+        return;
+      }
       res.status(500).json({
         error: 'Failed to generate audit report',
         message,

@@ -446,9 +446,9 @@ export function CredentialVerificationDashboard() {
       <CredentialDetailView
         result={selectedResult}
         onBack={() => setSelectedResult(null)}
-        onGenerateProof={async (credentialId: bigint, claimType: string) => {
-          // Handle proof generation
-          console.log(`Generating proof for credential ${credentialId} with claim type ${claimType}`);
+        onGenerateProof={async () => {
+          // Handle proof generation. The credential ID is not logged: the
+          // browser console is readable by anyone with DevTools open.
         }}
       />
     );

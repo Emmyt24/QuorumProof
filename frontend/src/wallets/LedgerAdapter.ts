@@ -65,7 +65,6 @@ export class LedgerAdapter implements WalletAdapter {
     const transport = await TransportWebUSB.create();
     const stellar = new StellarApp(transport);
     const txBuffer = Buffer.from(xdr, 'base64');
-    const path = this.getDerivationPath(accountIndex);
     const signature = await stellar.signTransaction(path, txBuffer);
     await transport.close();
     return signature.signature.toString('base64');

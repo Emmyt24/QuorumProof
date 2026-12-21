@@ -188,14 +188,17 @@ export async function simulateCall(method: string, args: ReturnType<typeof nativ
   }
 }
 
-export function u64Val(n: number | bigint) {
+/** A single encoded Soroban argument, as accepted by simulateCall. */
+export type ScValArg = ReturnType<typeof nativeToScVal>;
+
+export function u64Val(n: number | bigint): ScValArg {
   return nativeToScVal(BigInt(n), { type: 'u64' });
 }
 
-export function u32Val(n: number) {
+export function u32Val(n: number): ScValArg {
   return nativeToScVal(n, { type: 'u32' });
 }
 
-export function addressVal(addr: string) {
+export function addressVal(addr: string): ScValArg {
   return nativeToScVal(addr, { type: 'address' });
 }
