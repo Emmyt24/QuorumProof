@@ -31,6 +31,9 @@ explicit rollback (`npm run migrate:rollback`).
    instead — the runner tracks applied migrations by filename in
    `schema_migrations`, so editing history after the fact desyncs the
    changelog from what other environments already ran.
+5. Do not leave any other `.sql` files in this directory. The runner rejects
+   any `.sql` file that is not part of a recognized `NNNN_name.up.sql` /
+   `NNNN_name.down.sql` pair instead of silently skipping it.
 
 See [`docs/database-migrations.md`](../../docs/database-migrations.md) for
 how this integrates with API server startup and CI.
