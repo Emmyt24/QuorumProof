@@ -17,6 +17,7 @@ extern crate std;
 use std::vec::Vec;
 
 use bls12_381::{G1Affine, G2Affine, Scalar};
+use ff::Field;
 
 use crate::groth16::{G1_LEN, G2_LEN, PROOF_LEN, SCALAR_LEN};
 use crate::Groth16VerifyingKey;

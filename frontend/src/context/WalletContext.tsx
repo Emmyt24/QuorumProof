@@ -216,7 +216,6 @@ export function WalletProvider({ children }: WalletProviderProps) {
     walletType,
     accountIndex,
     activeIndex,
-    accountIndex,
     isConnected: wallets.length > 0,
     hasFreighter,
     isInitializing,

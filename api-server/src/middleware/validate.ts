@@ -77,6 +77,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { default as AjvLib } from 'ajv';
 import { problemJson } from './problemDetails.js';
+import { isIP } from 'node:net';
 
 const Ajv = AjvLib as unknown as new (opts: Record<string, unknown>) => {
   compile: (schema: Record<string, unknown>) => AjvValidatorFn;
@@ -516,10 +517,189 @@ export const credentialFilterValidator: CustomValidator = (data) => {
 };
 
 // ---------------------------------------------------------------------------
+// IP / CIDR validation (Issue #2113)
+// ---------------------------------------------------------------------------
+
+/** Maximum accepted length for an IP or CIDR string (IPv6 + prefix). */
+export const IP_ALLOWLIST_MAX_LENGTH = 64;
+
+/**
+ * Parse an IPv4 address into its 32-bit unsigned integer value.
+ * Returns `null` when the input is not a valid dotted-quad IPv4 address.
+ */
+function parseIPv4ToInt(value: string): number | null {
+  if (isIP(value) !== 4) return null;
+  const parts = value.split('.');
+  if (parts.length !== 4) return null;
+  let result = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const octet = Number(part);
+    if (octet < 0 || octet > 255) return null;
+    result = result * 256 + octet;
+  }
+  return result >>> 0;
+}
+
+/**
+ * Parse an IPv6 address into a 128-bit BigInt value.
+ * Returns `null` when the input is not a valid IPv6 address.
+ */
+function parseIPv6ToBigInt(value: string): bigint | null {
+  if (isIP(value) !== 6) return null;
+  // Strip an embedded IPv4 tail (e.g. ::ffff:192.0.2.1) and convert it to hex groups.
+  let address = value;
+  const lastColon = address.lastIndexOf(':');
+  const tail = address.slice(lastColon + 1);
+  if (tail.includes('.')) {
+    const v4 = parseIPv4ToInt(tail);
+    if (v4 === null) return null;
+    const hi = ((v4 >>> 16) & 0xffff).toString(16);
+    const lo = (v4 & 0xffff).toString(16);
+    address = `${address.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const halves = address.split('::');
+  if (halves.length > 2) return null;
+
+  const parseGroups = (segment: string): string[] =>
+    segment.length === 0 ? [] : segment.split(':');
+
+  const head = parseGroups(halves[0]);
+  const tailGroups = halves.length === 2 ? parseGroups(halves[1]) : [];
+  const missing = 8 - (head.length + tailGroups.length);
+  if (halves.length === 2 ? missing < 1 : missing !== 0) return null;
+
+  const groups = [
+    ...head,
+    ...Array.from({ length: halves.length === 2 ? missing : 0 }, () => '0'),
+    ...tailGroups,
+  ];
+  if (groups.length !== 8) return null;
+
+  let result = 0n;
+  for (const group of groups) {
+    if (!/^[0-9a-fA-F]{1,4}$/.test(group)) return null;
+    result = (result << 16n) | BigInt(parseInt(group, 16));
+  }
+  return result;
+}
+
+/**
+ * Validate an IPv4/IPv6 address or CIDR range.
+ *
+ * Returns `true` when valid, otherwise a human-readable error message.
+ * Rejects malformed addresses, prefix lengths outside 0-32 (IPv4) / 0-128
+ * (IPv6), and CIDR ranges whose network address is not aligned to the prefix
+ * (i.e. reversed or overlong ranges such as `10.0.0.1/8`).
+ */
+export function validateIpOrCidr(value: unknown): true | string {
+  if (typeof value !== 'string') return 'ip must be a string';
+  if (value.length === 0) return 'ip must not be empty';
+  if (value.length > IP_ALLOWLIST_MAX_LENGTH) {
+    return `ip must be at most ${IP_ALLOWLIST_MAX_LENGTH} characters`;
+  }
+  if (/\s/.test(value)) return 'ip must not contain whitespace';
+
+  const slashIndex = value.indexOf('/');
+  if (slashIndex === -1) {
+    return isIP(value) !== 0 ? true : 'ip must be a valid IPv4 or IPv6 address';
+  }
+  if (value.indexOf('/', slashIndex + 1) !== -1) {
+    return 'ip must contain at most one CIDR prefix';
+  }
+
+  const address = value.slice(0, slashIndex);
+  const prefixRaw = value.slice(slashIndex + 1);
+  if (!/^\d{1,3}$/.test(prefixRaw)) {
+    return 'CIDR prefix must be an integer';
+  }
+  const prefix = Number(prefixRaw);
+
+  const family = isIP(address);
+  if (family === 0) return 'ip must be a valid IPv4 or IPv6 address';
+
+  if (family === 4) {
+    if (prefix < 0 || prefix > 32) {
+      return 'IPv4 CIDR prefix must be between 0 and 32';
+    }
+    const addr = parseIPv4ToInt(address);
+    if (addr === null) return 'ip must be a valid IPv4 address';
+    const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+    if ((addr & mask) >>> 0 !== addr) {
+      return 'CIDR range must start at the network address (host bits must be zero)';
+    }
+    return true;
+  }
+
+  if (prefix < 0 || prefix > 128) {
+    return 'IPv6 CIDR prefix must be between 0 and 128';
+  }
+  const addr = parseIPv6ToBigInt(address);
+  if (addr === null) return 'ip must be a valid IPv6 address';
+  const hostBits = BigInt(128 - prefix);
+  const mask = hostBits === 0n ? (1n << 128n) - 1n : ((1n << 128n) - 1n) ^ ((1n << hostBits) - 1n);
+  if ((addr & mask) !== addr) {
+    return 'CIDR range must start at the network address (host bits must be zero)';
+  }
+  return true;
+}
+
+/**
+ * Custom validator for payloads carrying an `ip` field (body or params).
+ */
+export function ipAllowlistValidator(fieldName = 'ip'): CustomValidator {
+  return (data) => {
+    if (typeof data !== 'object' || data === null) return true;
+    const value = (data as Record<string, unknown>)[fieldName];
+    if (value === undefined || value === null) return true; // required-ness enforced by schema
+    const result = validateIpOrCidr(value);
+    return result === true ? true : `${fieldName}: ${result}`;
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Shared schemas
 // ---------------------------------------------------------------------------
 
 export const schemas = {
+  /** Issue #2113 — POST /admin/ip-whitelist body. */
+  ipWhitelistAdd: {
+    body: {
+      schema: {
+        type: 'object',
+        properties: {
+          ip: {
+            type: 'string',
+            minLength: 1,
+            maxLength: IP_ALLOWLIST_MAX_LENGTH,
+          },
+        },
+        required: ['ip'],
+        additionalProperties: false,
+      },
+      custom: ipAllowlistValidator('ip'),
+    },
+  },
+
+  /** Issue #2113 — DELETE /admin/ip-whitelist/:ip params. */
+  ipWhitelistParam: {
+    params: {
+      schema: {
+        type: 'object',
+        properties: {
+          ip: {
+            type: 'string',
+            minLength: 1,
+            maxLength: IP_ALLOWLIST_MAX_LENGTH,
+          },
+        },
+        required: ['ip'],
+        additionalProperties: false,
+      },
+      custom: ipAllowlistValidator('ip'),
+    },
+  },
   proofRequestCreate: {
     body: {
       type: 'object',
@@ -1114,6 +1294,42 @@ export const schemas = {
         signature: { type: 'string', minLength: 1, pattern: '\\S' },
       },
       required: ['challenge_id', 'holder_address', 'signature'],
+      additionalProperties: false,
+    },
+  },
+
+  /** Issue #2114 — POST /dashboard/disputes body. */
+  dashboardDisputeCreate: {
+    body: {
+      type: 'object',
+      properties: {
+        credential_id: { type: 'string', minLength: 1, maxLength: 128, pattern: '\\S' },
+        reason: { type: 'string', minLength: 1, maxLength: 2000, pattern: '\\S' },
+        description: { type: 'string', maxLength: 4000 },
+        evidence: { type: 'string', maxLength: 4000 },
+        contact_email: { type: 'string', maxLength: 254 },
+      },
+      required: ['credential_id', 'reason'],
+      additionalProperties: false,
+    },
+  },
+
+  /** Issue #2114 — POST /dashboard/access-log body. */
+  dashboardAccessLogCreate: {
+    body: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', minLength: 1, maxLength: 128, pattern: '\\S' },
+        resource: { type: 'string', minLength: 1, maxLength: 256, pattern: '\\S' },
+        resource_id: { type: 'string', maxLength: 256 },
+        actor: { type: 'string', maxLength: 256 },
+        ip_address: { type: 'string', maxLength: IP_ALLOWLIST_MAX_LENGTH },
+        user_agent: { type: 'string', maxLength: 512 },
+        status: { type: 'string', maxLength: 64 },
+        details: { type: 'string', maxLength: 2000 },
+        timestamp: { type: 'string', maxLength: 64 },
+      },
+      required: ['action', 'resource'],
       additionalProperties: false,
     },
   },
