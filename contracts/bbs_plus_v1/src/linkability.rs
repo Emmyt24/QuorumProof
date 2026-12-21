@@ -60,7 +60,7 @@ use alloc::vec::Vec;
 use crate::errors::{BbsError, BbsResult};
 use crate::presentation::{BbsPresentation, PresentationProof};
 use crate::primitives::Fr;
-use crate::signature::{BbsSignature, VerifyingKey};
+use crate::signature::{Signature, VerifyingKey};
 
 // ────────────────────────────────────────────────────────────────────────────
 // Nonce generation
@@ -232,7 +232,7 @@ fn read_u32(bytes: &[u8], offset: &mut usize) -> BbsResult<u32> {
 pub fn create_unlinkable_disclosure<R: rand::RngCore>(
     rng: &mut R,
     credential_id: &[u8],
-    signature: &BbsSignature,
+    signature: &Signature,
     vk: &VerifyingKey,
     messages: &[Fr],
     disclosed_indices: &[u32],
