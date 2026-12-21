@@ -15,6 +15,30 @@ import { logger } from '../services/logger.js';
 import {
   getDefaultDashboardAccessLogStore,
 } from '../services/dashboardAccessLogs.js';
+import { validate, type JsonSchema } from '../middleware/validate.js';
+
+const dashboardDisputeSchema: JsonSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['credential_id', 'reason'],
+  properties: {
+    credential_id: { type: 'string', minLength: 1, maxLength: 128 },
+    reason: { type: 'string', minLength: 1, maxLength: 2000 },
+    evidence_hash: { type: 'string', maxLength: 256 },
+  },
+};
+
+const dashboardAccessLogSchema: JsonSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['credential_id', 'accessed_by', 'reason'],
+  properties: {
+    credential_id: { type: 'string', minLength: 1, maxLength: 128 },
+    accessed_by: { type: 'string', minLength: 1, maxLength: 256 },
+    reason: { type: 'string', minLength: 1, maxLength: 2000 },
+    duration_seconds: { type: 'number', minimum: 0, maximum: 86400 },
+  },
+};
 
 export type SorobanClient = {
   simulateCall: typeof SimulateCallType;
@@ -448,18 +472,14 @@ export function createDashboardRouter(soroban: SorobanClient) {
    *   evidence_hash?: string (IPFS hash or similar)
    * }
    */
-  router.post('/disputes', async (req: Request, res: Response) => {
+  router.post('/disputes', validate(dashboardDisputeSchema), async (req: Request, res: Response) => {
     try {
       const userAddress = req.auth?.sub;
       if (!userAddress) {
         return res.status(401).json({ error: 'Unauthorized' });
       }
 
-      const { credential_id, reason, evidence_hash } = req.body;
-
-      if (!credential_id || !reason) {
-        return res.status(400).json({ error: 'Missing required fields: credential_id, reason' });
-      }
+      const { credential_id, reason } = req.body;
 
       // Create dispute
       const disputeId = `dispute_${Date.now()}_${randomBytes(16).toString('hex')}`;
@@ -495,7 +515,7 @@ export function createDashboardRouter(soroban: SorobanClient) {
    *   duration_seconds: number
    * }
    */
-  router.post('/access-log', async (req: Request, res: Response) => {
+  router.post('/access-log', validate(dashboardAccessLogSchema), async (req: Request, res: Response) => {
     try {
       const userAddress = req.auth?.sub;
       if (!userAddress) {
@@ -503,12 +523,6 @@ export function createDashboardRouter(soroban: SorobanClient) {
       }
 
       const { credential_id, accessed_by, reason, duration_seconds } = req.body;
-
-      if (!credential_id || !accessed_by || !reason) {
-        return res.status(400).json({
-          error: 'Missing required fields: credential_id, accessed_by, reason',
-        });
-      }
 
       const logEntry: DashboardAccessLog = await accessLogStore.record({
         credential_id,

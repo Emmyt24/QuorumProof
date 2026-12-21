@@ -1,5 +1,7 @@
 import express, { Request, Response } from 'express';
 import { rbac } from '../middleware/rbac.js';
+import { validate } from '../middleware/validate.js';
+import { schemas } from '../schemas/index.js';
 import { logger } from '../services/logger.js';
 import {
   getWhitelist,
@@ -42,13 +44,13 @@ router.get('/ip-whitelist', rbac.requirePermission('admin:all'), (req: Request, 
  * Add an IP to the whitelist
  * Body: { ip: string }
  */
-router.post('/ip-whitelist', rbac.requirePermission('admin:all'), (req: Request, res: Response) => {
+router.post(
+  '/ip-whitelist',
+  rbac.requirePermission('admin:all'),
+  validate({ body: schemas.ipWhitelistAdd }),
+  (req: Request, res: Response) => {
   try {
     const { ip } = req.body;
-
-    if (!ip || typeof ip !== 'string') {
-      return res.status(400).json({ error: 'IP address is required' });
-    }
 
     addToWhitelist(ip, req.requestId);
     res.json({
@@ -60,19 +62,20 @@ router.post('/ip-whitelist', rbac.requirePermission('admin:all'), (req: Request,
     logger.error('Error adding to whitelist', 'admin', { requestId: req.requestId, error: String(error) });
     res.status(500).json({ error: 'Failed to add IP to whitelist' });
   }
-});
+  },
+);
 
 /**
  * DELETE /api/admin/ip-whitelist/:ip
  * Remove an IP from the whitelist
  */
-router.delete('/ip-whitelist/:ip', rbac.requirePermission('admin:all'), (req: Request, res: Response) => {
+router.delete(
+  '/ip-whitelist/:ip',
+  rbac.requirePermission('admin:all'),
+  validate({ params: schemas.ipWhitelistParam }),
+  (req: Request, res: Response) => {
   try {
     const { ip } = req.params;
-
-    if (!ip) {
-      return res.status(400).json({ error: 'IP address is required' });
-    }
 
     const wasRemoved = removeFromWhitelist(decodeURIComponent(ip), req.requestId);
 
@@ -89,7 +92,8 @@ router.delete('/ip-whitelist/:ip', rbac.requirePermission('admin:all'), (req: Re
     logger.error('Error removing from whitelist', 'admin', { requestId: req.requestId, error: String(error) });
     res.status(500).json({ error: 'Failed to remove IP from whitelist' });
   }
-});
+  },
+);
 
 /**
  * DELETE /api/admin/ip-whitelist

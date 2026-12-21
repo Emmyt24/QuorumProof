@@ -20,6 +20,9 @@ document covers the Liquibase-style migration framework in
   checksum recorded when it was applied, the runner throws instead of
   silently proceeding — this catches the "someone edited an already-shipped
   migration" mistake instead of letting environments silently diverge.
+- If the migrations directory contains a `.sql` file that is not a paired
+  `NNNN_name.up.sql` / `NNNN_name.down.sql` migration (for example a
+  misnamed file), the runner throws instead of silently skipping it.
 
 ## Auto-migration on startup
 

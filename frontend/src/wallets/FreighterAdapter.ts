@@ -5,6 +5,25 @@ import {
 } from '@stellar/freighter-api';
 import type { WalletAdapter, WalletType } from './types';
 
+export type WalletErrorCode =
+  | 'NOT_INSTALLED'
+  | 'NO_ADDRESS'
+  | 'USER_REJECTED'
+  | 'SIGNING_FAILED';
+
+/** Typed error raised by wallet adapters so callers can branch on `code`. */
+export class WalletError extends Error {
+  readonly code: WalletErrorCode;
+
+  constructor(code: WalletErrorCode, message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'WalletError';
+    this.code = code;
+  }
+}
+
+const REJECTION_PATTERN = /reject|den(y|ied)|declin|cancel/i;
+
 export class FreighterAdapter implements WalletAdapter {
   readonly type: WalletType = 'freighter';
   readonly name = 'Freighter';
@@ -24,12 +43,12 @@ export class FreighterAdapter implements WalletAdapter {
   async connect(accountIndex: number = 0): Promise<string> {
     const connected = await isConnected();
     if (!connected.isConnected) {
-      throw new Error('Freighter extension not detected');
+      throw new WalletError('NOT_INSTALLED', 'Freighter extension not detected');
     }
     await setAllowed();
     const result = await getAddress();
     if (!result.address) {
-      throw new Error('Failed to get address from Freighter');
+      throw new WalletError('NO_ADDRESS', 'Failed to get address from Freighter');
     }
     this._address = result.address;
     this._accountIndex = accountIndex;
@@ -53,12 +72,23 @@ export class FreighterAdapter implements WalletAdapter {
     return this._accountIndex;
   }
 
-  async signTransaction(xdr: string, accountIndex?: number): Promise<string> {
+  async signTransaction(xdr: string): Promise<string> {
     const { signTransaction } = await import('@stellar/freighter-api');
-    const result = await signTransaction(xdr);
+    let result;
+    try {
+      result = await signTransaction(xdr);
+    } catch (err) {
+      throw toSigningError(err instanceof Error ? err.message : String(err), err);
+    }
     if ('error' in result && result.error) {
-      throw new Error(result.error);
+      throw toSigningError(String(result.error), result.error);
     }
     return result.signedTxXdr;
   }
+}
+
+function toSigningError(message: string, cause: unknown): WalletError {
+  return REJECTION_PATTERN.test(message)
+    ? new WalletError('USER_REJECTED', message, { cause })
+    : new WalletError('SIGNING_FAILED', message, { cause });
 }

@@ -11,12 +11,16 @@ import { validate, schemas } from '../middleware/validate.js';
 
 const router = Router();
 
-// Create singleton instance (in production, would be persisted to database)
+// Singleton instance. State is persisted under REVOCATION_REGISTRY_DATA_DIR
+// (#2131) so revocations and peer sync positions survive a restart; when the
+// variable is unset the registry stays memory-only.
 let registry: DistributedRevocationRegistry | null = null;
 
 function getRegistry(): DistributedRevocationRegistry {
   if (!registry) {
-    registry = new DistributedRevocationRegistry();
+    registry = new DistributedRevocationRegistry({
+      dataDir: process.env.REVOCATION_REGISTRY_DATA_DIR || undefined,
+    });
   }
   return registry;
 }

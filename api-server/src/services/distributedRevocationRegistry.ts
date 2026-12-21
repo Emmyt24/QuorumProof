@@ -12,6 +12,8 @@
  */
 
 import { randomBytes } from 'crypto';
+import path from 'path';
+import { DurableLog } from './durableLog.js';
 
 export type RevocationNodeRole = 'leader' | 'follower' | 'candidate';
 export type RevocationConsensusState = 'committed' | 'pending' | 'conflicted';
@@ -22,6 +24,12 @@ export interface RevocationPeer {
   last_seen: string;
   reachable: boolean;
   sync_version: number;
+  /**
+   * Delivery cursor: the highest local revocation sequence number that has
+   * been handed to this peer. Records with a higher sequence are replayed
+   * when the peer is (re)connected.
+   */
+  sequence: number;
 }
 
 export interface RevocationRecord {
@@ -32,6 +40,30 @@ export interface RevocationRecord {
   locked_until?: string | null;
   consensus_version: number;
   merkle_hash: string;
+  /** Monotonic per-node sequence number assigned when the record was created (1-based). */
+  sequence: number;
+}
+
+export interface DistributedRevocationRegistryOptions {
+  /** Node identifier. Defaults to the persisted id, or a freshly generated one. */
+  nodeId?: string;
+  /**
+   * Directory in which revocation records and peer state are persisted.
+   * When omitted the registry is memory-only.
+   */
+  dataDir?: string;
+}
+
+const STORE_FILE = 'revocation-registry.jsonl';
+const META_KEY = 'meta';
+const RECORD_PREFIX = 'record:';
+const PEER_PREFIX = 'peer:';
+
+interface PersistedMeta {
+  node_id: string;
+  state_version: number;
+  committed_version: number;
+  last_updated: string;
 }
 
 export interface RevocationState {
@@ -57,12 +89,16 @@ export class DistributedRevocationRegistry {
   private syncLog: SyncMessage[] = [];
   private role: RevocationNodeRole = 'candidate';
   private nodeId: string;
+  private readonly store: DurableLog<unknown> | null;
   private readonly BYZANTIUM_FAULT_TOLERANCE = 3; // Tolerates f<n/3 malicious nodes
   private readonly SYNC_INTERVAL_MS = 5000;
   private readonly PEER_TIMEOUT_MS = 30000;
 
-  constructor(nodeId?: string) {
-    this.nodeId = nodeId || this.generateNodeId();
+  constructor(nodeIdOrOptions?: string | DistributedRevocationRegistryOptions) {
+    const opts: DistributedRevocationRegistryOptions =
+      typeof nodeIdOrOptions === 'string' ? { nodeId: nodeIdOrOptions } : nodeIdOrOptions ?? {};
+    this.store = opts.dataDir ? new DurableLog<unknown>(path.join(opts.dataDir, STORE_FILE)) : null;
+    this.nodeId = '';
     this.localRegistry = {
       state_version: 0,
       records: new Map(),
@@ -70,6 +106,54 @@ export class DistributedRevocationRegistry {
       committed_version: 0,
       last_updated: new Date().toISOString(),
     };
+    this.loadFromStore(opts.nodeId);
+  }
+
+  /**
+   * Restores records, peers and counters from the durable store, if any.
+   * Peers keep their persisted delivery cursor so that a restart does not
+   * re-send records a peer has already received.
+   */
+  private loadFromStore(requestedNodeId?: string): void {
+    const meta = this.store?.get(META_KEY) as PersistedMeta | undefined;
+    this.nodeId = requestedNodeId || meta?.node_id || this.generateNodeId();
+
+    if (this.store) {
+      if (meta) {
+        this.localRegistry.state_version = meta.state_version;
+        this.localRegistry.committed_version = meta.committed_version;
+      }
+      for (const [key, value] of this.store.entries()) {
+        if (key.startsWith(RECORD_PREFIX)) {
+          const record = value as RevocationRecord;
+          this.localRegistry.records.set(record.credential_id, record);
+        } else if (key.startsWith(PEER_PREFIX)) {
+          const peer = value as RevocationPeer;
+          this.peers.set(peer.peer_id, peer);
+        }
+      }
+    }
+
+    this.updateMerkleRoot();
+    this.evaluateLeaderElection();
+    this.persistMeta();
+  }
+
+  private persistMeta(): void {
+    this.store?.set(META_KEY, {
+      node_id: this.nodeId,
+      state_version: this.localRegistry.state_version,
+      committed_version: this.localRegistry.committed_version,
+      last_updated: this.localRegistry.last_updated,
+    } satisfies PersistedMeta);
+  }
+
+  private persistRecord(record: RevocationRecord): void {
+    this.store?.set(`${RECORD_PREFIX}${record.credential_id}`, record);
+  }
+
+  private persistPeer(peer: RevocationPeer): void {
+    this.store?.set(`${PEER_PREFIX}${peer.peer_id}`, peer);
   }
 
   /**
@@ -89,6 +173,7 @@ export class DistributedRevocationRegistry {
       locked_until: lockedUntil || null,
       consensus_version: this.localRegistry.state_version,
       merkle_hash: this.calculateRecordHash(credentialId, revokedBy),
+      sequence: this.localRegistry.state_version + 1,
     };
 
     this.localRegistry.records.set(credentialId, record);
@@ -96,8 +181,10 @@ export class DistributedRevocationRegistry {
     this.updateMerkleRoot();
     this.recordSyncMessage('revocation_update', this.localRegistry.state_version, record);
 
-    this.broadcastToConsensus(record);
+    this.broadcastToConsensus();
 
+    this.persistRecord(record);
+    this.persistMeta();
     return record;
   }
 
@@ -111,10 +198,12 @@ export class DistributedRevocationRegistry {
       last_seen: new Date().toISOString(),
       reachable: true,
       sync_version: 0,
+      sequence: 0,
     };
 
     this.peers.set(peerId, peer);
     this.evaluateLeaderElection();
+    this.persistPeer(peer);
 
     return peer;
   }
@@ -127,17 +216,21 @@ export class DistributedRevocationRegistry {
     if (peer) {
       peer.reachable = false;
       this.evaluateLeaderElection();
+      this.persistPeer(peer);
     }
   }
 
   /**
-   * Marks a peer as reachable again
+   * Marks a peer as reachable again and replays any revocations it missed
+   * while it was unreachable (including across a restart of this node).
    */
   markPeerReachable(peerId: string): void {
     const peer = this.peers.get(peerId);
     if (peer) {
       peer.reachable = true;
       this.evaluateLeaderElection();
+      this.persistPeer(peer);
+      this.syncWithPeer(peerId);
     }
   }
 
@@ -162,6 +255,8 @@ export class DistributedRevocationRegistry {
     this.localRegistry.records.set(record.credential_id, record);
     peer.sync_version = Math.max(peer.sync_version, record.consensus_version);
     this.updateMerkleRoot();
+    this.persistRecord(record);
+    this.persistPeer(peer);
 
     return true;
   }
@@ -201,7 +296,9 @@ export class DistributedRevocationRegistry {
   }
 
   /**
-   * Performs a merkle tree sync with a peer
+   * Replays every local revocation the peer has not yet been sent (sequence
+   * greater than the peer's delivery cursor), in sequence order, and advances
+   * the cursor. Returns false if the peer is unknown or unreachable.
    */
   syncWithPeer(peerId: string): boolean {
     const peer = this.peers.get(peerId);
@@ -209,19 +306,20 @@ export class DistributedRevocationRegistry {
       return false;
     }
 
-    if (peer.sync_version >= this.localRegistry.committed_version) {
-      return true;
-    }
+    const pending = Array.from(this.localRegistry.records.values())
+      .filter(r => r.sequence > peer.sequence)
+      .sort((a, b) => a.sequence - b.sequence);
 
-    const missingRecords = Array.from(this.localRegistry.records.values()).filter(
-      r => r.consensus_version > peer.sync_version
-    );
-
-    for (const record of missingRecords) {
-      this.receiveRevocationUpdate(peerId, record);
+    for (const record of pending) {
+      this.recordSyncMessage('revocation_update', record.sequence, {
+        target_peer: peerId,
+        record,
+      });
+      peer.sequence = record.sequence;
     }
 
     peer.last_seen = new Date().toISOString();
+    this.persistPeer(peer);
     return true;
   }
 
@@ -294,15 +392,14 @@ export class DistributedRevocationRegistry {
   }
 
   /**
-   * Broadcasts revocation update to peers (simplified)
+   * Broadcasts pending revocations to every reachable peer (simplified: no
+   * network transport). Unreachable peers keep their cursor and receive the
+   * missed records on reconnect.
    */
-  private broadcastToConsensus(record: RevocationRecord): void {
+  private broadcastToConsensus(): void {
     for (const peer of this.peers.values()) {
       if (peer.reachable) {
-        this.recordSyncMessage('revocation_update', record.consensus_version, {
-          target_peer: peer.peer_id,
-          record,
-        });
+        this.syncWithPeer(peer.peer_id);
       }
     }
   }
@@ -390,5 +487,6 @@ export class DistributedRevocationRegistry {
    */
   commitState(): void {
     this.localRegistry.committed_version = this.localRegistry.state_version;
+    this.persistMeta();
   }
 }
