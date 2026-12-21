@@ -4488,7 +4488,7 @@ mod tests {
     use super::*;
     use super::mock_quorum_proof::{QuorumProofContract, QuorumProofContractClient};
     use soroban_sdk::testutils::{Address as _, Events as _, Ledger as _};
-    use soroban_sdk::{BytesN, FromVal, TryFromVal};
+    use soroban_sdk::{vec, BytesN, FromVal, TryFromVal};
     use std::string::ToString;
 
     // --- Deployment verification tests ---
@@ -7751,5 +7751,117 @@ mod tests_ttl_2171 {
 
         assert_eq!(client.get_clawback_request(&clawback_id).id, clawback_id);
         assert!(client.get_pending_clawbacks().contains(clawback_id));
+    }
+}
+
+/// Issue #2176: unauthorised-caller tests for state-changing SBT entry points
+/// that gate on ownership or admin role. Each test uses a stranger (not the
+/// token owner / admin) and asserts the contract rejects the call.
+#[cfg(test)]
+mod tests_issue_2176 {
+    use super::*;
+    use super::mock_quorum_proof::{QuorumProofContract, QuorumProofContractClient};
+    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::{Address, Bytes, Env};
+
+    fn setup(env: &Env) -> (SbtRegistryContractClient, Address, QuorumProofContractClient) {
+        env.mock_all_auths();
+        let qp_id = env.register_contract(None, QuorumProofContract);
+        let qp_client = QuorumProofContractClient::new(env, &qp_id);
+        let admin = Address::generate(env);
+        qp_client.initialize(&admin);
+
+        let sbt_id = env.register_contract(None, SbtRegistryContract);
+        let sbt_client = SbtRegistryContractClient::new(env, &sbt_id);
+        sbt_client.initialize(&admin, &qp_id);
+        (sbt_client, admin, qp_client)
+    }
+
+    /// Mint a token for `owner` and return its id.
+    fn mint_for(
+        env: &Env,
+        client: &SbtRegistryContractClient,
+        qp_client: &QuorumProofContractClient,
+        owner: &Address,
+    ) -> u64 {
+        let issuer = Address::generate(env);
+        let meta = Bytes::from_slice(env, b"ipfs://meta");
+        let cred_id = qp_client.issue_credential(&issuer, owner, &1u32, &meta, &None, &0u64);
+        client.mint(owner, &cred_id, &Bytes::from_slice(env, b"ipfs://QmSBT"))
+    }
+
+    #[test]
+    #[should_panic(expected = "HostError")]
+    fn test_update_metadata_non_owner_rejected() {
+        let env = Env::default();
+        let (client, _admin, qp_client) = setup(&env);
+        let owner = Address::generate(&env);
+        let token_id = mint_for(&env, &client, &qp_client, &owner);
+        let stranger = Address::generate(&env);
+        client.update_metadata(&stranger, &token_id, &Bytes::from_slice(&env, b"ipfs://hijack"));
+    }
+
+    #[test]
+    #[should_panic(expected = "HostError")]
+    fn test_set_co_owner_non_owner_rejected() {
+        let env = Env::default();
+        let (client, _admin, qp_client) = setup(&env);
+        let owner = Address::generate(&env);
+        let token_id = mint_for(&env, &client, &qp_client, &owner);
+        let stranger = Address::generate(&env);
+        let co_owner = Address::generate(&env);
+        client.set_co_owner(&stranger, &token_id, &co_owner);
+    }
+
+    #[test]
+    #[should_panic(expected = "HostError")]
+    fn test_update_sbt_metadata_commitment_non_owner_rejected() {
+        let env = Env::default();
+        let (client, _admin, qp_client) = setup(&env);
+        let owner = Address::generate(&env);
+        let token_id = mint_for(&env, &client, &qp_client, &owner);
+        let stranger = Address::generate(&env);
+        client.update_sbt_metadata_commitment(
+            &stranger,
+            &token_id,
+            &Bytes::from_slice(&env, &[0u8; 32]),
+            &Bytes::from_slice(&env, &[0u8; 64]),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "HostError")]
+    fn test_register_sbt_in_marketplace_non_owner_rejected() {
+        let env = Env::default();
+        let (client, _admin, qp_client) = setup(&env);
+        let owner = Address::generate(&env);
+        let token_id = mint_for(&env, &client, &qp_client, &owner);
+        let stranger = Address::generate(&env);
+        client.register_sbt_in_marketplace(
+            &stranger,
+            &token_id,
+            &Bytes::from_slice(&env, b"market-1"),
+            &Bytes::from_slice(&env, b"{}"),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "HostError")]
+    fn test_set_reputation_config_non_admin_rejected() {
+        let env = Env::default();
+        let (client, _admin, _qp_client) = setup(&env);
+        let stranger = Address::generate(&env);
+        client.set_reputation_config(&stranger, &1u32, &1u32);
+    }
+
+    /// Positive control: the owner can update metadata, so the rejection above
+    /// is caused by the caller's identity and not by a broken fixture.
+    #[test]
+    fn test_owner_can_update_metadata() {
+        let env = Env::default();
+        let (client, _admin, qp_client) = setup(&env);
+        let owner = Address::generate(&env);
+        let token_id = mint_for(&env, &client, &qp_client, &owner);
+        client.update_metadata(&owner, &token_id, &Bytes::from_slice(&env, b"ipfs://new"));
     }
 }

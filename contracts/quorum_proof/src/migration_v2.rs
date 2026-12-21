@@ -11,6 +11,23 @@ use crate::{migration, ContractError, Credential, DataKey, EXTENDED_TTL, STANDAR
 /// Version tag written to each credential once it passes the V1→V2 transform (Issue #1731).
 const V2_VERSION_TAG: &str = "v2";
 
+/// Issue #2167: extend the TTL of a persistent migration record.
+///
+/// Every persistent key written by the migration is extended on write, and
+/// extended on read when it exists. Records that the migration reads often
+/// (schema version, checkpoint, version tags) are therefore kept alive by use,
+/// and a record that was written once still lives for `EXTENDED_TTL` ledgers
+/// after its last write or read. Without the extension the record expires at the
+/// default persistent TTL and the migration state or version tag disappears.
+fn extend_migration_ttl<K>(env: &Env, key: &K)
+where
+    K: soroban_sdk::IntoVal<Env, soroban_sdk::Val>,
+{
+    env.storage()
+        .persistent()
+        .extend_ttl(key, STANDARD_TTL, EXTENDED_TTL);
+}
+
 /// Schema version identifier
 #[contracttype]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -78,29 +95,50 @@ pub enum DataKeyMigrationV2 {
     CredentialVersionTag(u64),
 }
 
+/// Issue #2167: TTL policy for migration records.
+///
+/// Every persistent record the migration writes goes through `persist_record`, which
+/// extends the entry's TTL to the contract's standard persistent window
+/// (`STANDARD_TTL` threshold, `EXTENDED_TTL` target) right after the write. Without this,
+/// migration records (schema version, checkpoints, validation errors and V2 version tags)
+/// expire on the ledger and the migrated data becomes unreadable.
+fn persist_record<K, V>(env: &Env, key: &K, value: &V)
+where
+    K: soroban_sdk::IntoVal<Env, soroban_sdk::Val>,
+    V: soroban_sdk::IntoVal<Env, soroban_sdk::Val>,
+{
+    env.storage().persistent().set(key, value);
+    env.storage()
+        .persistent()
+        .extend_ttl(key, STANDARD_TTL, EXTENDED_TTL);
+}
+
 /// Get current schema version
 pub fn get_schema_version(env: &Env) -> SchemaVersion {
     let key = DataKeyMigrationV2::SchemaVersion;
-    env.storage()
-        .persistent()
-        .get::<DataKeyMigrationV2, u32>(&key)
-        .and_then(SchemaVersion::from_u32)
-        .unwrap_or(SchemaVersion::V1)
+    match env.storage().persistent().get::<DataKeyMigrationV2, u32>(&key) {
+        Some(raw) => {
+            extend_migration_ttl(env, &key);
+            SchemaVersion::from_u32(raw).unwrap_or(SchemaVersion::V1)
+        }
+        None => SchemaVersion::V1,
+    }
 }
 
 /// Set schema version
 fn set_schema_version(env: &Env, version: SchemaVersion) {
     let key = DataKeyMigrationV2::SchemaVersion;
-    env.storage()
-        .persistent()
-        .set(&key, &version.as_u32());
+    persist_record(env, &key, &version.as_u32());
 }
 
 /// Issue #1731: Read the V2 version tag the transform wrote for a credential, if any.
 pub fn get_credential_version_tag(env: &Env, credential_id: u64) -> Option<String> {
-    env.storage()
-        .persistent()
-        .get(&DataKeyMigrationV2::CredentialVersionTag(credential_id))
+    let key = DataKeyMigrationV2::CredentialVersionTag(credential_id);
+    let tag: Option<String> = env.storage().persistent().get(&key);
+    if tag.is_some() {
+        extend_migration_ttl(env, &key);
+    }
+    tag
 }
 
 /// Every migration entry point is admin-only. The caller must be the stored admin,
@@ -169,7 +207,7 @@ pub fn start_migration_v1_to_v2(env: &Env, admin: &Address) -> u32 {
     }
 
     let key = DataKeyMigrationV2::MigrationCheckpoint;
-    env.storage().persistent().set(&key, &checkpoint);
+    persist_record(env, &key, &checkpoint);
 
     job.id
 }
@@ -203,6 +241,7 @@ pub fn migrate_chunk_v1_to_v2(env: &Env, admin: &Address, chunk_size: u32) -> Mi
         .unwrap_or_else(|| {
             panic_with_error!(env, ContractError::MigrationCheckpointNotFound);
         });
+    extend_migration_ttl(env, &key);
 
     let clamped_size = migration::clamp_chunk_size(chunk_size);
 
@@ -265,7 +304,7 @@ pub fn migrate_chunk_v1_to_v2(env: &Env, admin: &Address, chunk_size: u32) -> Mi
         }
     }
 
-    env.storage().persistent().set(&key, &checkpoint);
+    persist_record(env, &key, &checkpoint);
 
     // Log any validation errors
     // Append rather than overwrite, so failures from earlier chunks are kept.
@@ -279,7 +318,7 @@ pub fn migrate_chunk_v1_to_v2(env: &Env, admin: &Address, chunk_size: u32) -> Mi
         for entry in errors.iter() {
             all_errors.push_back(entry);
         }
-        env.storage().persistent().set(&error_key, &all_errors);
+        persist_record(env, &error_key, &all_errors);
     }
 
     checkpoint
@@ -310,11 +349,10 @@ fn transform_credential_v1_to_v2(env: &Env, credential_id: u64) -> Result<(), St
 
     let key = DataKeyMigrationV2::CredentialVersionTag(credential_id);
     if env.storage().persistent().has(&key) {
+        extend_migration_ttl(env, &key);
         return Ok(());
     }
-    env.storage()
-        .persistent()
-        .set(&key, &String::from_str(env, V2_VERSION_TAG));
+    persist_record(env, &key, &String::from_str(env, V2_VERSION_TAG));
     Ok(())
 }
 
@@ -332,6 +370,7 @@ pub fn validate_migration_integrity(env: &Env) -> bool {
         .persistent()
         .get::<DataKeyMigrationV2, MigrationCheckpoint>(&key)
     {
+        extend_migration_ttl(env, &key);
         checkpoint.status == MigrationStatus::Completed && checkpoint.failed_items == 0
     } else {
         false
@@ -341,9 +380,14 @@ pub fn validate_migration_integrity(env: &Env) -> bool {
 /// Get migration status
 pub fn get_migration_status(env: &Env) -> Option<MigrationCheckpoint> {
     let key = DataKeyMigrationV2::MigrationCheckpoint;
-    env.storage()
+    let checkpoint = env
+        .storage()
         .persistent()
-        .get::<DataKeyMigrationV2, MigrationCheckpoint>(&key)
+        .get::<DataKeyMigrationV2, MigrationCheckpoint>(&key);
+    if checkpoint.is_some() {
+        extend_migration_ttl(env, &key);
+    }
+    checkpoint
 }
 
 /// Pause ongoing migration
@@ -360,7 +404,7 @@ pub fn pause_migration(env: &Env, admin: &Address) {
         if checkpoint.status == MigrationStatus::InProgress {
             checkpoint.status = MigrationStatus::Paused;
             checkpoint.last_updated_at = env.ledger().timestamp();
-            env.storage().persistent().set(&key, &checkpoint);
+            persist_record(env, &key, &checkpoint);
         }
     }
 }
@@ -379,7 +423,7 @@ pub fn resume_migration(env: &Env, admin: &Address) {
         if checkpoint.status == MigrationStatus::Paused {
             checkpoint.status = MigrationStatus::InProgress;
             checkpoint.last_updated_at = env.ledger().timestamp();
-            env.storage().persistent().set(&key, &checkpoint);
+            persist_record(env, &key, &checkpoint);
         }
     }
 }
@@ -403,7 +447,7 @@ pub fn rollback_migration(env: &Env, admin: &Address) {
             let mut updated = checkpoint.clone();
             updated.status = MigrationStatus::Failed;
             updated.last_updated_at = env.ledger().timestamp();
-            env.storage().persistent().set(&key, &updated);
+            persist_record(env, &key, &updated);
         }
     }
 }
@@ -449,5 +493,91 @@ mod tests {
             MigrationStatus::Completed as u32,
             3u32
         );
+    }
+}
+
+/// Issue #2167: migration records must survive a ledger advance past the default TTL.
+#[cfg(test)]
+mod ttl_tests {
+    use super::*;
+    use crate::{CredentialStatus, RenewalStatus};
+    use soroban_sdk::testutils::{Address as _, Ledger};
+
+    /// Advance the ledger past the default persistent TTL of the test env.
+    /// A record that was never extended expires at this point.
+    fn advance_past_default_ttl(env: &Env) {
+        let default_ttl = env.ledger().get().min_persistent_entry_ttl;
+        env.ledger()
+            .with_mut(|li| li.sequence_number += default_ttl + 1);
+    }
+
+    fn v1_credential(env: &Env, id: u64) -> Credential {
+        Credential {
+            id,
+            subject: Address::generate(env),
+            issuer: Address::generate(env),
+            credential_type: 1,
+            metadata_hash: soroban_sdk::Bytes::from_slice(env, &[1u8; 32]),
+            revoked: false,
+            suspended: false,
+            status: CredentialStatus::Active,
+            expires_at: None,
+            version: 1,
+            renewal_status: RenewalStatus::Active,
+            required_attestations: 0,
+            metadata_schema_version: 1,
+            auto_renew: false,
+        }
+    }
+
+    #[test]
+    fn schema_version_survives_ledger_advance() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, crate::QuorumProofContract);
+        env.as_contract(&contract_id, || {
+            set_schema_version(&env, SchemaVersion::V2);
+
+            advance_past_default_ttl(&env);
+
+            assert_eq!(get_schema_version(&env), SchemaVersion::V2);
+        });
+    }
+
+    #[test]
+    fn migration_checkpoint_survives_ledger_advance() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, crate::QuorumProofContract);
+        let admin = Address::generate(&env);
+        env.as_contract(&contract_id, || {
+            env.storage().instance().set(&DataKey::Admin, &admin);
+            init_migration_v2(&env);
+            // No credentials exist, so the job completes immediately and writes a checkpoint.
+            start_migration_v1_to_v2(&env, &admin);
+
+            advance_past_default_ttl(&env);
+
+            let checkpoint = get_migration_status(&env).expect("checkpoint must survive");
+            assert_eq!(checkpoint.status, MigrationStatus::Completed);
+        });
+    }
+
+    #[test]
+    fn credential_version_tag_survives_ledger_advance() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, crate::QuorumProofContract);
+        env.as_contract(&contract_id, || {
+            env.storage()
+                .instance()
+                .set(&DataKey::Credential(7), &v1_credential(&env, 7));
+            transform_credential_v1_to_v2(&env, 7).expect("transform must succeed");
+
+            advance_past_default_ttl(&env);
+
+            assert_eq!(
+                get_credential_version_tag(&env, 7),
+                Some(String::from_str(&env, V2_VERSION_TAG))
+            );
+        });
     }
 }

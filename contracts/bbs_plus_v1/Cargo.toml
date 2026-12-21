@@ -56,6 +56,10 @@ soroban-sdk = { version = "21.7", optional = true }
 # no_std/on-chain code only ever verifies, never signs.
 rand = { version = "0.8", optional = true, default-features = false, features = ["std", "std_rng"] }
 
+# JSON protocol for the `bbs_signer` CLI (Issues #2184, #2185). Optional so
+# the contract-facing library build does not pull in serde_json.
+serde_json = { version = "1", optional = true, default-features = false, features = ["std"] }
+
 [dev-dependencies]
 # Property-based testing for unlinkability & correctness
 proptest = { version = "1.0", default-features = false, features = ["alloc", "std"] }
@@ -66,8 +70,15 @@ proptest = { version = "1.0", default-features = false, features = ["alloc", "st
 name = "bbs_plus_benchmarks"
 harness = false
 
+# The signer binary the api-server calls over stdio. Needs std for OS entropy.
+[[bin]]
+name = "bbs_signer"
+path = "src/bin/bbs_signer.rs"
+required-features = ["cli"]
+
 [features]
 default = ["std"]
+cli = ["std", "dep:serde_json"]
 # NOTE: bls12_381 0.8 has no `std` feature of its own (only `alloc`); it's
 # std-agnostic already via `alloc`, which is enabled unconditionally below.
 std = ["zeroize/std", "sha2/std", "ff/std", "rand"]

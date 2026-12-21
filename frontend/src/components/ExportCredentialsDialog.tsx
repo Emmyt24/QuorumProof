@@ -4,10 +4,20 @@ import { exportCredentials } from '../lib/exportUtils';
 
 interface ExportCredentialsDialogProps {
   credentials: Credential[];
+  /**
+   * Returns true when the current user may read (and therefore export) a credential.
+   * Credentials failing this check are never written to the export. Defaults to allowing all.
+   */
+  canRead?: (credential: Credential) => boolean;
   onClose: () => void;
 }
 
-export function ExportCredentialsDialog({ credentials, onClose }: ExportCredentialsDialogProps) {
+export function ExportCredentialsDialog({
+  credentials: requestedCredentials,
+  canRead = () => true,
+  onClose,
+}: ExportCredentialsDialogProps) {
+  const credentials = requestedCredentials.filter((c) => canRead(c));
   const [format, setFormat] = useState<'json' | 'csv' | 'pdf'>('json');
   const [isExporting, setIsExporting] = useState(false);
 
@@ -100,7 +110,7 @@ export function ExportCredentialsDialog({ credentials, onClose }: ExportCredenti
           <button
             className="btn btn--primary"
             onClick={handleExport}
-            disabled={isExporting}
+            disabled={isExporting || credentials.length === 0}
           >
             {isExporting ? 'Exporting...' : `Export as ${format.toUpperCase()}`}
           </button>

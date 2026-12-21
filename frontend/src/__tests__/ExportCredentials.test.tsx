@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { exportToJSON, exportToCSV, downloadFile, buildQrUrl, exportToPDF } from '../lib/exportUtils';
+import { exportToJSON, exportToCSV, downloadFile, buildQrSvg, exportToPDF } from '../lib/exportUtils';
 import type { Credential } from '../lib/contracts/quorumProof';
 
 const mockCredential: Credential = {
@@ -93,16 +93,16 @@ describe('Export Credentials', () => {
     });
   });
 
-  describe('buildQrUrl', () => {
-    it('returns a URL containing the credential id', () => {
-      const url = buildQrUrl('42', 'https://example.com');
-      expect(url).toContain('42');
-      expect(url).toContain('chart.googleapis.com');
+  describe('buildQrSvg', () => {
+    it('renders a local SVG with no external URL', () => {
+      const svg = buildQrSvg('https://app.example.com/verify?id=7');
+      expect(svg.startsWith('<svg')).toBe(true);
+      expect(svg).not.toMatch(/https?:\/\//);
+      expect(svg).not.toContain('googleapis');
     });
 
-    it('encodes the verify URL in the QR link', () => {
-      const url = buildQrUrl('7', 'https://app.example.com');
-      expect(url).toContain(encodeURIComponent('https://app.example.com/verify?id=7'));
+    it('produces different output for different payloads', () => {
+      expect(buildQrSvg('https://a.example/verify?id=1')).not.toBe(buildQrSvg('https://a.example/verify?id=2'));
     });
   });
 
@@ -121,7 +121,7 @@ describe('Export Credentials', () => {
           return 'blob:mock-url';
         });
 
-      exportToPDF(mockCredential, 'https://example.com');
+      await exportToPDF(mockCredential, 'https://example.com');
 
       expect(openSpy).toHaveBeenCalledWith('blob:mock-url', '_blank', 'noopener,noreferrer');
       expect(capturedBlob).toBeInstanceOf(Blob);
@@ -130,17 +130,43 @@ describe('Export Credentials', () => {
       expect(html).toContain(mockCredential.id.toString());
       expect(html).toContain(mockCredential.subject);
       expect(html).toContain(mockCredential.issuer);
-      // QR code image present
-      expect(html).toContain('chart.googleapis.com');
+      // QR code rendered inline, not fetched from a third party
+      expect(html).toContain('<svg');
+      expect(html).not.toContain('chart.googleapis.com');
       // Verify link present
       expect(html).toContain(`/verify?id=${mockCredential.id}`);
 
       createObjectURLSpy.mockRestore();
     });
 
-    it('does nothing when window.open returns null', () => {
+    it('does nothing when window.open returns null', async () => {
       vi.spyOn(window, 'open').mockReturnValue(null);
-      expect(() => exportToPDF(mockCredential, 'https://example.com')).not.toThrow();
+      await expect(exportToPDF(mockCredential, 'https://example.com')).resolves.toBeUndefined();
+    });
+
+    it('makes no requests to third-party hosts and embeds its fonts', async () => {
+      vi.spyOn(window, 'open').mockReturnValue(null);
+      let capturedBlob: Blob | undefined;
+      const createObjectURLSpy = vi
+        .spyOn(URL, 'createObjectURL')
+        .mockImplementation((blob: Blob) => {
+          capturedBlob = blob;
+          return 'blob:mock-url';
+        });
+
+      await exportToPDF(mockCredential, 'https://example.com');
+
+      const html = await capturedBlob!.text();
+      // No external stylesheets, font hosts or image hosts
+      expect(html).not.toMatch(/<link\b/i);
+      expect(html).not.toMatch(/fonts\.(googleapis|gstatic)\.com/);
+      expect(html).not.toMatch(/<img\b/i);
+      // Fonts are inlined as data URIs so the page renders offline
+      expect(html).toContain("font-family: 'Inter'");
+      expect(html).toContain("font-family: 'JetBrains Mono'");
+      expect(html).toMatch(/src: url\(data:font\/woff2;base64,/);
+
+      createObjectURLSpy.mockRestore();
     });
 
     it('marks revoked credentials in the PDF', async () => {
@@ -153,7 +179,7 @@ describe('Export Credentials', () => {
           return 'blob:mock-url';
         });
 
-      exportToPDF({ ...mockCredential, revoked: true }, 'https://example.com');
+      await exportToPDF({ ...mockCredential, revoked: true }, 'https://example.com');
 
       const html = await capturedBlob!.text();
       expect(html).toContain('Revoked');
