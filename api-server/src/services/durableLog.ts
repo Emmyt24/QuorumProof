@@ -37,6 +37,14 @@ export class DurableLog<T> {
         // Tolerate a torn last line from a crash mid-append.
       }
     }
+
+    // Every complete append ends with '\n'. If the file does not, the last
+    // line is a torn fragment. Appending to it would glue the next record
+    // onto the fragment and that record would be lost on the next load, so
+    // rewrite the file from the recovered state first (#2133).
+    if (raw.length > 0 && !raw.endsWith('\n')) {
+      this.compact();
+    }
   }
 
   private appendLine(obj: unknown): void {

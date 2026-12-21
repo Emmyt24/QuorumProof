@@ -18,8 +18,12 @@
  * • TTL         : Each entry has a configurable time-to-live (default 5 min).
  *               Expired entries are evicted lazily on read and proactively
  *               by a periodic sweep.
- * • Size cap    : When the entry count exceeds `maxEntries` the oldest
- *               entries are evicted first (insertion-order LRU via Map).
+ * • Size cap    : The cache never holds more than `maxEntries` entries.
+ *               Eviction is least-recently-used (#2132): every hit moves
+ *               the entry to the most-recent end of the Map, so the head
+ *               of the Map is always the entry that was used longest ago.
+ * • Metrics     : hit, miss and eviction counters are exposed in Prometheus
+ *               text format via `getMetricsPrometheus()` and `/metrics/proof-memo`.
  * • Invalidation: Callers can invalidate by credential ID (e.g. on revocation
  *               or state change) or flush the entire cache.
  *
@@ -145,6 +149,9 @@ export class ProofMemoizationService {
   constructor(opts: ProofMemoizationOptions = {}) {
     this.ttlMs = opts.ttlMs ?? 300_000;
     this.maxEntries = opts.maxEntries ?? 10_000;
+    if (!Number.isInteger(this.maxEntries) || this.maxEntries < 1) {
+      throw new RangeError(`maxEntries must be a positive integer, got ${this.maxEntries}`);
+    }
     this.cache = new Map();
     this.credentialIndex = new Map();
 
@@ -174,6 +181,9 @@ export class ProofMemoizationService {
       return undefined;
     }
     this._hits++;
+    // LRU: re-insert so this key becomes the most recently used.
+    this.cache.delete(key);
+    this.cache.set(key, entry);
     return entry;
   }
 
@@ -187,11 +197,15 @@ export class ProofMemoizationService {
     claimType: string,
     verified: boolean,
   ): void {
-    // Evict oldest entry when at capacity (and this key is not already present)
-    if (!this.cache.has(key) && this.cache.size >= this.maxEntries) {
-      const oldestKey = this.cache.keys().next().value as string | undefined;
-      if (oldestKey !== undefined) {
-        this._evictKey(oldestKey, 'size');
+    // Overwriting an existing key must not count as growth; drop it first so
+    // the re-insert below makes it the most recently used entry.
+    if (this.cache.has(key)) {
+      this._evictKey(key, 'replace');
+    } else {
+      // Evict the least recently used entry (Map head) when at capacity.
+      while (this.cache.size >= this.maxEntries) {
+        const lruKey = this.cache.keys().next().value as string;
+        this._evictKey(lruKey, 'size');
       }
     }
 
@@ -255,6 +269,33 @@ export class ProofMemoizationService {
   }
 
   /**
+   * Prometheus text-format (v0.0.4) exposition of the cache counters and
+   * occupancy. Hits, misses and evictions are counters; size and the
+   * configured bound are gauges.
+   */
+  getMetricsPrometheus(): string {
+    const s = this.getStats();
+    return [
+      '# HELP quorumproof_proof_memo_entries Live entries in the proof memoization cache',
+      '# TYPE quorumproof_proof_memo_entries gauge',
+      `quorumproof_proof_memo_entries ${s.size}`,
+      '# HELP quorumproof_proof_memo_max_entries Configured maximum entries in the proof memoization cache',
+      '# TYPE quorumproof_proof_memo_max_entries gauge',
+      `quorumproof_proof_memo_max_entries ${this.maxEntries}`,
+      '# HELP quorumproof_proof_memo_hits_total Proof memoization cache hits',
+      '# TYPE quorumproof_proof_memo_hits_total counter',
+      `quorumproof_proof_memo_hits_total ${s.hits}`,
+      '# HELP quorumproof_proof_memo_misses_total Proof memoization cache misses',
+      '# TYPE quorumproof_proof_memo_misses_total counter',
+      `quorumproof_proof_memo_misses_total ${s.misses}`,
+      '# HELP quorumproof_proof_memo_evictions_total Proof memoization entries evicted, by reason',
+      '# TYPE quorumproof_proof_memo_evictions_total counter',
+      `quorumproof_proof_memo_evictions_total{reason="size"} ${s.sizeEvictions}`,
+      `quorumproof_proof_memo_evictions_total{reason="ttl"} ${s.ttlEvictions}`,
+    ].join('\n') + '\n';
+  }
+
+  /**
    * Reset hit/miss/eviction counters without clearing the cache entries.
    */
   resetStats(): void {
@@ -278,7 +319,7 @@ export class ProofMemoizationService {
 
   // ── Internal helpers ───────────────────────────────────────────────────────
 
-  private _evictKey(key: string, reason: 'ttl' | 'size'): void {
+  private _evictKey(key: string, reason: 'ttl' | 'size' | 'replace'): void {
     const entry = this.cache.get(key);
     if (!entry) return;
     this.cache.delete(key);
@@ -287,8 +328,9 @@ export class ProofMemoizationService {
       keys.delete(key);
       if (keys.size === 0) this.credentialIndex.delete(entry.credentialId);
     }
+    // A replacement is not an eviction, so it is not counted.
     if (reason === 'ttl') this._ttlEvictions++;
-    else this._sizeEvictions++;
+    else if (reason === 'size') this._sizeEvictions++;
   }
 
   /**

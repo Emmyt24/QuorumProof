@@ -13,6 +13,40 @@ const MAX_FILTER_DEPTH = 6;
  * maliciously deep query string instead of rejecting the whole request.
  */
 
+/** Thrown internally when a client-supplied filter must be rejected outright. */
+class FilterRejected extends Error {}
+
+const MAX_REGEX_PATTERN_LENGTH = 128;
+const CASE_INSENSITIVE_PREFIX = /^\(\?i\)/;
+// A quantified group that itself contains a quantifier, e.g. `(a+)+`, `(.*)*`
+// or `(a*){2,}`. This is the classic catastrophic-backtracking shape.
+const NESTED_QUANTIFIER = /\([^()]*[*+}]\)[*+{]/;
+
+/**
+ * True when a client-supplied regex is safe to evaluate: bounded in length,
+ * free of nested-quantifier shapes, and valid regex syntax once the optional
+ * `(?i)` prefix is removed.
+ */
+export function isSafeFilterRegex(pattern: string): boolean {
+  if (pattern.length === 0 || pattern.length > MAX_REGEX_PATTERN_LENGTH) return false;
+  if (NESTED_QUANTIFIER.test(pattern)) return false;
+  try {
+    new RegExp(pattern.replace(CASE_INSENSITIVE_PREFIX, ''));
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+function parseOperatorValue(field: string, op: FilterOp, value: unknown): FilterNode {
+  if (op === 'regex') {
+    if (typeof value !== 'string' || !isSafeFilterRegex(value)) {
+      throw new FilterRejected(`regex filter on ${field} is unsafe or invalid`);
+    }
+  }
+  return { field, op, value };
+}
+
 function parseFieldFilter(field: string, value: unknown, depth: number): FilterNode[] {
   if (depth > MAX_FILTER_DEPTH || value == null) return [];
   if (typeof value !== 'object') {
@@ -21,7 +55,7 @@ function parseFieldFilter(field: string, value: unknown, depth: number): FilterN
   const nodes: FilterNode[] = [];
   for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
     if (OPERATORS.has(key)) {
-      nodes.push({ field, op: key as FilterOp, value: val });
+      nodes.push(parseOperatorValue(field, key as FilterOp, val));
     } else {
       // Nested field path, e.g. metadata[name][regex] -> "metadata.name"
       nodes.push(...parseFieldFilter(`${field}.${key}`, val, depth + 1));
@@ -53,6 +87,11 @@ function parseGroup(raw: unknown, depth: number): FilterNode[] {
       const inner = parseGroupOrArray(val, depth + 1);
       if (inner.length > 0) nodes.push({ not: inner.length === 1 ? inner[0] : { and: inner } });
     } else {
+      // Reserved query keys (status, owner, ...) carry their own meaning and
+      // must not be reusable as filter fields inside a filter group.
+      if (RESERVED_SEARCH_QUERY_KEYS.has(key)) {
+        throw new FilterRejected(`reserved key ${key} cannot be used as a filter field`);
+      }
       nodes.push(...parseFieldFilter(key, val, depth + 1));
     }
   }
@@ -192,19 +231,29 @@ export function parseCredentialFilters(
  * Builds the full filter tree from an Express `req.query` object: the
  * `filter[...]` and-or-not tree plus any top-level bracket-operator fields
  * like `attestation_count[gte]=2`.
+ *
+ * Returns null when the query must be rejected: an unsafe or invalid regex,
+ * or a reserved query key used as a field inside a `filter[...]` group.
+ * Rejecting (rather than dropping the condition) keeps a bad filter from
+ * silently widening the result set.
  */
-export function parseFilterTree(query: Record<string, unknown>): FilterNode[] {
+export function parseFilterTree(query: Record<string, unknown>): FilterNode[] | null {
   const nodes: FilterNode[] = [];
 
-  if (query.filter !== undefined) {
-    nodes.push(...parseGroup(query.filter, 0));
-  }
-
-  for (const [key, value] of Object.entries(query)) {
-    if (RESERVED_SEARCH_QUERY_KEYS.has(key)) continue;
-    if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
-      nodes.push(...parseFieldFilter(key, value, 0));
+  try {
+    if (query.filter !== undefined) {
+      nodes.push(...parseGroup(query.filter, 0));
     }
+
+    for (const [key, value] of Object.entries(query)) {
+      if (RESERVED_SEARCH_QUERY_KEYS.has(key)) continue;
+      if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+        nodes.push(...parseFieldFilter(key, value, 0));
+      }
+    }
+  } catch (err) {
+    if (err instanceof FilterRejected) return null;
+    throw err;
   }
 
   return nodes;
